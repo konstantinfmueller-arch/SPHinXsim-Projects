@@ -95,6 +95,16 @@ void FluidDynamicsBuilder::addBoundaryCondition(
             FixConstraintCK>(emitter);
         auto &injection = main_methods.template addStateDynamics<
             EmitterInflowInjectionCK>(emitter);
+        auto &emitter_shift_pin = main_methods.template addStateDynamics<
+             ConstantConstraintCK, Vecd>(emitter, "Displacement", Vecd::Zero());
+
+        initialization_pipeline.insert_hook(
+            InitializationHookPoint::InitialAfterLinearCorrectionMatrix, [&]()
+            { emitter_shift_pin.exec(); });
+
+        simulation_pipeline.insert_hook(
+            SimulationHookPoint::AfterLinearCorrectionMatrix, [&]()
+            { emitter_shift_pin.exec(); });
 
         fluid_solver_config.emitter_on_ = true; // enable emitter
         if (config.contains("on_schedule"))
