@@ -67,6 +67,7 @@ from sphinxsim.llm import get_llm
 from sphinxsim.llm.common import LLMRepairWarning, dump_simulation_config_json
 from sphinxsim.visualization.preview_runtime import (
     _ShellPreviewRuntime,
+    _remove_temporary_file,
     _write_validated_config,
 )
 
@@ -402,25 +403,38 @@ def cmd_run(args: argparse.Namespace) -> int:
         config_path = PROJECT_ROOT / ".build-temp" / config_path
 
     # Write the Pydantic-validated config to a temp file before passing to C++.
-    validated_config_path: str | None = None
-    tmp_cfg = tempfile.NamedTemporaryFile(
-        mode="w", suffix=".json", delete=False, prefix="sphinxsim_run_",
-        dir=str(config_path.parent),
-    )
+    validated_config_path: Path | None = None
+    config_written = False
     try:
-        tmp_cfg.write(config.model_dump_json(indent=2, exclude_none=True))
-        tmp_cfg.close()
-        validated_config_path = tmp_cfg.name
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            suffix=".json",
+            delete=False,
+            prefix="sphinxsim_run_",
+            dir=str(config_path.parent),
+        ) as tmp_cfg:
+            validated_config_path = Path(tmp_cfg.name)
+            tmp_cfg.write(config.model_dump_json(indent=2, exclude_none=True))
+        config_written = True
     except OSError as exc:
         print(f"Error writing validated config: {exc}", file=sys.stderr)
         return 1
+    finally:
+        if not config_written:
+            _remove_temporary_file(validated_config_path, "validated run config")
 
+    assert validated_config_path is not None
     try:
-        sim = sph.SPHSimulation(validated_config_path)
+        sim = sph.SPHSimulation(str(validated_config_path))
         print(f"Preview runtime config written to: {validated_config_path}")
 
-        # Create temp directory in project root, not relative to cwd
-        output_dir = PROJECT_ROOT / ".build-temp" / "test_simulation"
+        # Preserve the legacy shared root unless an isolated run directory is requested.
+        requested_output_dir = getattr(args, "output_dir", None)
+        output_dir = (
+            Path(requested_output_dir).resolve()
+            if requested_output_dir
+            else PROJECT_ROOT / ".build-temp" / "test_simulation"
+        )
         output_dir.mkdir(exist_ok=True, parents=True)
         sim.resetOutputRoot(str(output_dir))
         print(f"📁 Now, the output folder is changed to: {output_dir}")
@@ -454,8 +468,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         print(f"   Run config: {config_path}")
 
         # Show output location
-        safe_name = first_body_name.replace(' ', '_').replace('/', '_')[:50]
-        output_dir = PROJECT_ROOT / ".build-temp" / "simulations" / safe_name
+        # Keep output_dir unchanged: it is the actual root passed to SPHinXsys.
         print(f"\n📁 Simulation output saved to:")
         print(f"   {output_dir}")
 
@@ -486,11 +499,7 @@ def cmd_run(args: argparse.Namespace) -> int:
 
     finally:
         # Always clean up the validated temp config.
-        if validated_config_path:
-            try:
-                os.unlink(validated_config_path)
-            except OSError:
-                pass
+        _remove_temporary_file(validated_config_path, "validated run config")
 
 
 def cmd_preview(args: argparse.Namespace) -> int:
@@ -628,6 +637,7 @@ _SHELL_COMMANDS = (
     "validate",
     "run",
     "preview",
+    "initialize-simulation",
     "continue-to-run",
     "replay",
     "explore",
@@ -637,9 +647,19 @@ _SHELL_COMMANDS = (
 )
 
 
+def _split_shell_command(text: str) -> list[str]:
+    if sys.platform != "win32":
+        return shlex.split(text)
+    lexer = shlex.shlex(text, posix=True)
+    lexer.whitespace_split = True
+    lexer.commenters = ""
+    lexer.escape = ""
+    return list(lexer)
+
+
 def _shell_completion_matches(prefix: str, text: str) -> list[str]:
     try:
-        words = shlex.split(prefix)
+        words = _split_shell_command(prefix)
     except ValueError:
         words = prefix.split()
 
@@ -665,25 +685,79 @@ def _shell_completion_matches(prefix: str, text: str) -> list[str]:
     for match in matches:
         candidate = match
         if text.startswith("~"):
-            candidate = "~" + os.path.relpath(match, os.path.expanduser("~"))
+            relative = os.path.relpath(match, os.path.expanduser("~"))
+            candidate = "~" if relative == "." else os.path.join("~", relative)
+        if sys.platform == "win32" and "/" in text and "\\" not in text:
+            candidate = candidate.replace("\\", "/")
         if os.path.isdir(match):
             candidate += "/"
         results.append(candidate)
     return sorted(results)
 
 
+def _windows_shell_completion_matches(line: str) -> list[str]:
+    start = 0
+    quote = None
+    token = []
+    for index, char in enumerate(line):
+        if quote:
+            if char == quote:
+                quote = None
+            else:
+                token.append(char)
+        elif char in "\"'":
+            quote = char
+        elif char.isspace():
+            start = index + 1
+            token = []
+        else:
+            token.append(char)
+
+    text = "".join(token)
+    prefix = line[:start]
+    matches = _shell_completion_matches(prefix, text)
+    if not prefix:
+        return matches
+
+    quoted = quote or line[start:start + 1] in ("'", '"') or any(
+        char.isspace() or char == "'" for match in matches for char in match
+    )
+    quote_char = line[start:start + 1]
+    if quote_char not in ("'", '"') or any(quote_char in match for match in matches):
+        quote_char = '"'
+    results = []
+    for match in matches:
+        if match.endswith("/") and "\\" in text and "/" not in text:
+            match = match[:-1] + "\\"
+        if quoted:
+            closing = "" if match.endswith(("/", "\\")) else quote_char
+            match = quote_char + match + closing
+        results.append(prefix + match)
+    return results
+
+
 def _shell_readline_completer(text: str, state: int) -> str | None:
     if readline is None:
         return None
-    matches = _shell_completion_matches(
-        readline.get_line_buffer()[: readline.get_begidx()], text
-    )
+    if sys.platform == "win32":
+        matches = _windows_shell_completion_matches(text)
+    else:
+        matches = _shell_completion_matches(
+            readline.get_line_buffer()[: readline.get_begidx()], text
+        )
     return matches[state] if state < len(matches) else None
 
 
 def _configure_shell_readline() -> None:
     if readline is None:
+        print("Shell completion and history are unavailable: readline is not installed.", file=sys.stderr)
         return
+    if sys.platform == "win32":
+        # pyreadline3 does not recognize quoted delimiters; complete the whole line.
+        readline.set_completer_delims("")
+    else:
+        delimiters = readline.get_completer_delims().replace("/", "")
+        readline.set_completer_delims(delimiters)
     readline.set_completer(_shell_readline_completer)
     readline.parse_and_bind("tab: complete")
 
@@ -711,7 +785,7 @@ def cmd_shell(args: argparse.Namespace) -> int:
             "Commands: load FILE, generate DESCRIPTION FILE, "
             "update [--patch-mode] [--dry-run] [--strict true|false] INSTRUCTION, "
             "validate, run [--with-animation], preview [--with-particles] [--screenshot FILE], "
-                "continue-to-run [--refresh-interval SECONDS], replay, explore QUESTION, exit"
+                "initialize-simulation, continue-to-run, replay [--relaxation], explore QUESTION, exit"
     )
     print("Note: relative paths are resolved from the current directory first, then .build-temp/.")
 
@@ -750,9 +824,10 @@ def cmd_shell(args: argparse.Namespace) -> int:
             print("  preview                         - Render geometry/BC preview (requires pyvista)")
             print("  preview --with-particles        - Run particle generation and overlay particles")
             print("  preview --screenshot FILE        - Save a screenshot to FILE instead of interactive window")
-            print("  continue-to-run [--refresh-interval SECONDS]")
-            print("                                 - Finish and run the retained particle preview simulation")
-            print("  replay                          - Replay recorded particle snapshots at up to 25 FPS")
+            print("  initialize-simulation           - Build and initialize the retained particle preview")
+            print("  continue-to-run")
+            print("                                 - Run the initialized particle preview simulation")
+            print("  replay [--relaxation]           - Replay simulation or relaxation snapshots at up to 25 FPS")
             print("  run [--with-animation]          - Run config; optionally preview particles and animate")
             print("  exit                            - Exit shell")
             continue
@@ -762,7 +837,7 @@ def cmd_shell(args: argparse.Namespace) -> int:
             if translated_parts is not None:
                 parts = translated_parts
             else:
-                parts = shlex.split(line)
+                parts = _split_shell_command(line)
         except ValueError as exc:
             print(f"Invalid command syntax: {exc}", file=sys.stderr)
             continue
@@ -772,9 +847,8 @@ def cmd_shell(args: argparse.Namespace) -> int:
 
         cmd = parts[0]
 
-        # A retained simulation has exactly one follow-up command. Any other
-        # command abandons it and lets the native wrapper release its state.
-        if cmd != "continue-to-run":
+        # Relaxation replay also retains the simulation for later initialization.
+        if cmd not in {"initialize-simulation", "continue-to-run"} and parts != ["replay", "--relaxation"]:
             preview_runtime.discard_pending_simulation()
 
         if cmd == "load":
@@ -942,30 +1016,31 @@ def cmd_shell(args: argparse.Namespace) -> int:
                 print("ℹ️ Preview window is persistent in shell mode; run `preview` again after edits.")
             continue
 
+        if cmd == "initialize-simulation":
+            if len(parts) != 1:
+                print("Usage: initialize-simulation", file=sys.stderr)
+                continue
+            _ = preview_runtime.initialize_simulation()
+            continue
+
         if cmd == "continue-to-run":
-            refresh_interval = 10.0
-            if len(parts) == 3 and parts[1] == "--refresh-interval":
-                try:
-                    refresh_interval = float(parts[2])
-                except ValueError:
-                    refresh_interval = 0.0
-            elif len(parts) != 1:
+            if len(parts) != 1:
                 print(
-                    "Usage: continue-to-run [--refresh-interval SECONDS]",
+                    "Usage: continue-to-run",
                     file=sys.stderr,
                 )
                 continue
-            if refresh_interval <= 0.0:
-                print("Refresh interval must be greater than zero.", file=sys.stderr)
-                continue
-            _ = preview_runtime.continue_to_run(refresh_interval)
+            _ = preview_runtime.continue_to_run()
             continue
 
         if cmd == "replay":
-            if len(parts) != 1:
-                print("Usage: replay", file=sys.stderr)
+            if len(parts) == 1:
+                _ = preview_runtime.replay_animation()
+            elif parts == ["replay", "--relaxation"]:
+                _ = preview_runtime.replay_animation(relaxation=True)
+            else:
+                print("Usage: replay [--relaxation]", file=sys.stderr)
                 continue
-            _ = preview_runtime.replay_animation()
             continue
 
         if cmd == "run":
@@ -991,7 +1066,7 @@ def cmd_shell(args: argparse.Namespace) -> int:
                     with_particles=True,
                     force=True,
                 )
-                if preview_rc == 0:
+                if preview_rc == 0 and preview_runtime.initialize_simulation() == 0:
                     _ = preview_runtime.continue_to_run()
                 continue
 
@@ -1060,8 +1135,49 @@ def cmd_shell(args: argparse.Namespace) -> int:
         print(f"Unknown command: {cmd}. Type 'help' for commands.", file=sys.stderr)
 
 # ---------------------------------------------------------------------------
+# Standalone chatbot launcher
+# ---------------------------------------------------------------------------
+
+
+def cmd_chatbot(args: argparse.Namespace) -> int:
+    """Launch the independent standalone Chainlit chatbot."""
+    try:
+        from sphinxsim.ui.chatbot.application import (
+            ChatbotDependencyError,
+            launch_chatbot,
+        )
+        return launch_chatbot(
+            host=args.host,
+            port=args.port,
+            headless=args.headless,
+            watch=args.watch,
+        )
+    except (ImportError, ChatbotDependencyError) as exc:
+        print(
+            "The chatbot requires Chainlit. Install the chatbot extra and try "
+            "again: pip install -e .[chatbot]",
+            file=sys.stderr,
+        )
+        print(f"Import detail: {exc}", file=sys.stderr)
+        return 1
+
+
+# ---------------------------------------------------------------------------
 # Argument parser
 # ---------------------------------------------------------------------------
+
+
+def cmd_workbench(args: argparse.Namespace) -> int:
+    """Open the unified Qt/PyVista/Chainlit workbench."""
+    try:
+        import importlib.util
+        if importlib.util.find_spec("chainlit") is None:
+            raise ImportError("Install sphinxsim[chatbot,visualization] to use the workbench.")
+        from sphinxsim.ui.workbench.window import launch_workbench
+        return launch_workbench(PROJECT_ROOT, args.workspace, args.config_file)
+    except (ImportError, ValueError, OSError) as exc:
+        print(f"Workbench could not start: {exc}", file=sys.stderr)
+        return 1
 
 COMPLETION_SCRIPTS = {
     "bash": """_sphinxsim_completion() {
@@ -1132,6 +1248,11 @@ def _build_parser() -> argparse.ArgumentParser:
 
     subparsers = parser.add_subparsers(dest="command", required=True)
 
+    workbench = subparsers.add_parser("workbench", help="Open JSON editor, Preview and Chainlit in one desktop window.")
+    workbench.add_argument("config_file", nargs="?", type=Path, help="JSON to edit; defaults to a workspace copy of the column-collapse demo.")
+    workbench.add_argument("--workspace", type=Path, default=PROJECT_ROOT / ".build-temp" / "workbench")
+    workbench.set_defaults(func=cmd_workbench)
+
     # generate
     gen = subparsers.add_parser(
         "generate",
@@ -1185,6 +1306,12 @@ def _build_parser() -> argparse.ArgumentParser:
     # run
     run = subparsers.add_parser("run", help="Run a simulation from a JSON config file.")
     run.add_argument("config_file", nargs='?', default="config.json", help="Path to JSON config file.")
+    run.add_argument(
+        "--output-dir",
+        default=None,
+        metavar="DIR",
+        help="Write simulation artifacts under DIR instead of the legacy shared output root.",
+    )
     run.set_defaults(func=cmd_run)
 
     # preview
@@ -1231,6 +1358,9 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     shell.set_defaults(func=cmd_shell)
 
+    from sphinxsim.agent_cli import configure_agent_parser
+    configure_agent_parser(subparsers, PROJECT_ROOT)
+
     from sphinxsim.commands import register
     register(subparsers)
     return parser
@@ -1255,13 +1385,14 @@ def _parse_shell_ai_cli_style(text: str) -> list[str] | None:
     if not stripped.startswith("/"):
         return None
 
-    parts = shlex.split(stripped)
+    parts = _split_shell_command(stripped)
     if not parts:
         return None
 
     command = parts[0][1:]
     valid_commands = {
-        "generate", "validate", "update", "run", "preview", "continue-to-run", "explore", "shell"
+        "load", "generate", "validate", "update", "run", "preview", "initialize-simulation",
+        "continue-to-run", "replay", "explore", "shell"
     }
     if command not in valid_commands:
         return None

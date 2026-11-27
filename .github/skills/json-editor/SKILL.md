@@ -31,6 +31,11 @@ and round-tripping behavior, or code that integrates with the editor.
 - The desktop layer also accesses the editor hooks and tree. Check both CLI and
   desktop call sites before changing the `_json_editor` hook shape or refresh
   behavior.
+- The shell preview's "Simulation Properties" dock has a "Simulation ▾" menu
+  row above the filter for particle generation, initialization, continued run,
+  and animation replay controls. Keep it distinct from the tree-header
+  "Setting ▾" menu and wire it only for the shell preview runtime; native
+  desktop and Workbench have separate controls.
 - Qt is optional and is imported lazily when installing the editor. Preserve
   graceful operation when Qt is unavailable.
 - Preserve sparse source JSON when saving: only apply actual edits, avoid adding
@@ -40,6 +45,16 @@ and round-tripping behavior, or code that integrates with the editor.
   and use the runtime's configured writer for saved content.
 - Preserve editor state behavior, including undo/revert, dirty-state handling,
   reload/discard confirmation, list editing, and preview refresh cancellation.
+- Bind callbacks from application-wide Qt signals through a `QObject` receiver
+  parented to the target widget; direct Python closures can outlive the editor
+  and access deleted Qt wrappers.
+- Preview bindings use `set_preview_elements` with canonical dot-separated
+  paths mapped to annotation and visualization actor lists. Shell Preview and
+  the desktop session rebind after scene rebuilds; do not keep stale actors.
+  Visibility actions are display-only and enabled only for bound actors.
+- Annotation hover and click links are installed by the preview runtime; clicking
+  reveals the linked tree entry. The Workbench does not currently bind these
+  annotation or visualization links to its separate canvas.
 
 ## Workflow
 
