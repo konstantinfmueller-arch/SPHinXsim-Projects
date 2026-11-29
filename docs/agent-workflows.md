@@ -4,6 +4,11 @@ SPHinXsim uses its existing `sphinxsim` package and CLI for both people and
 agents. MCP exposes the same application operations. There is no separate
 agent package, command-line program, required cloud service or container image.
 
+For the built-in durable calibration, optimization, sweep, and RL orchestration
+layer, see [AgentCAE](agent-cae.md) and [Gymnasium RL workflows](agent-rl.md). For
+the desktop editor, Preview, and embedded Chat workflow, see
+[AI Workbench](workbench.md).
+
 For client configuration and resource access, see [MCP setup](mcp.md). The optional
 [companion skill](https://github.com/Xiangyu-Hu/SPHinXsim/blob/main/.github/skills/sphinxsim/SKILL.md) follows the repository's
 `.github/skills/` convention. Install the complete `sphinxsim` skill directory,
@@ -13,7 +18,7 @@ It guides experiment design and quality interpretation; it grants no access.
 ## Installation
 
 Follow the platform [installation guide](installation.md) to build the native
-bindings. From this checkout, install the optional features you need:
+bindings. On Linux and macOS, install the optional features you need:
 
 ```sh
 python -m pip install '.[dev,cad,mcp,results,visualization]'
@@ -21,15 +26,25 @@ sphinxsim --help
 python -m sphinxsim --help
 ```
 
+On Windows, use the CI-tested installation without the `cad` extra:
+
+```powershell
+python -m pip install -e ".[dev,visualization]"
+```
+
+See the [Windows guide](installation-windows.md) for the CadQuery DLL conflict.
+CAD modeling is unavailable without CadQuery. Install `results`
+separately if headless result export or quality checks are needed.
+
 `cad` installs CadQuery/OCCT and mesh validation dependencies. `results` supplies
 VTK and mesh boolean support for headless export and quality checks. `mcp`
 installs the official MCP Python SDK. `visualization` supplies the native Qt
 window. These extras do not replace the compiled SPHinXsim bindings. Basic
 CLI/schema use does not import CAD, MCP or Qt until requested.
 
-The native simulator retains its platform support. Detached local jobs currently
-require POSIX process supervision; on Windows use native synchronous `run`
-and `preview`. A remote desktop, GPU runtime, display/input provider, authentication
+Detached local jobs use native process supervision on Windows and POSIX.
+Windows workers use hidden console processes and process-identity checks for
+cancellation. A remote desktop, GPU runtime, display/input provider, authentication
 gateway and container packaging are the deployment owner's responsibility and
 are not shipped in this change.
 
@@ -55,9 +70,13 @@ machine output; native execution diagnostics go to stderr or bounded job logs.
 
 ```sh
 sphinxsim capabilities --json
+sphinxsim templates --json
+sphinxsim init 2d/column_collapse project/config.json --root /workspace --json
 sphinxsim validate project/config.json --root /workspace --json
 sphinxsim compile specification.json -o reviewed-config.json --json
 sphinxsim geometry recipe.json -o project/models/candidate --json
+sphinxsim results project/config.json --output-dir project/run_01 --root /workspace --json
+sphinxsim results project/config.json --output-dir project/run_01 --save-bundle project/cycles_bundle --color-by Velocity --root /workspace --json
 ```
 
 Compilation accepts `{ "version": 1, "configuration": <native configuration> }`.
@@ -99,8 +118,10 @@ sphinxsim project project/config.json --root /workspace --json
 sphinxsim preview project/config.json --with-particles --detach --root /workspace --json
 sphinxsim run project/config.json --detach --root /workspace --json
 sphinxsim job status reference.json --root /workspace --json
+sphinxsim job wait reference.json --timeout 120 --root /workspace --json
 sphinxsim job continue reference.json --root /workspace --json
 sphinxsim job results reference.json --root /workspace --json
+sphinxsim restore project/config.json --root /workspace --json
 ```
 
 `--json`/`--detach` select headless job publication for run/preview. For the
@@ -193,7 +214,11 @@ Only complete VTP snapshots are decoded; unfinished files are retried. Results
 can remain available after a failed execution and are marked partial when incomplete.
 Bodies can be fluids or continua; counts may vary per frame and fields are taken
 from actual output. `results_inspect` returns bounded summaries and verified
-resource references, not every frame in the model context.
+resource references, not every frame in the model context. For high-quality visual
+deliverables, `results_summary` and `results_render` also accept `renderer: "cycles"`
+(invoking an isolated `blender --background` subprocess when Blender is installed)
+or `save_bundle` (exporting a portable `scene.json` + content-addressed `.bin`
+Cycles bundle without requiring Blender or PyVista on the compute host).
 
 Quality reports inspect saved outputs: finite data, output time coverage,
 particle counts, supported domain checks and penetration into supported static
@@ -205,7 +230,7 @@ physics combinations; global extrema do not locate a pressure hotspot.
 
 ## Tests
 
-Use the existing project build, install and test entry points:
+On Linux and macOS, use the existing project build, install and test entry points:
 
 ```sh
 python -m pip install -e '.[dev,cad,mcp,results,visualization]'
@@ -213,10 +238,14 @@ pytest tests/ -v
 ctest --test-dir build-integrated --output-on-failure -L simulation_class
 ```
 
+On Windows, use the CI-tested installation above instead of installing `cad`.
+
 The native Linux CI installs the extras and runs real OCCT, stdio MCP, native
-particle/continue/lease and J2 material-builder tests. It also runs an opt-in
-real Qt/VTK window and PNG test under Xvfb with a CPU renderer. Without bindings,
+particle/continue/lease and J2 material-builder tests. It also runs opt-in
+real Qt/VTK window, particle visibility, and PNG tests under Xvfb with a CPU renderer. Without bindings,
 local native tests skip explicitly; `SPHINXSIM_REQUIRE_NATIVE_TESTS=1` turns that
-absence into failure. `SPHINXSIM_DESKTOP_TESTS=1` enables the real-window test
-when a display and bindings are available. Qt editor tests alone do not establish
-GPU or remote-desktop end-to-end behavior.
+absence into failure. `SPHINXSIM_DESKTOP_TESTS=1` enables the real-rendering tests,
+including off-screen PyVista plotters, when a display and bindings are available.
+Qt editor tests alone do not establish GPU or remote-desktop end-to-end behavior.
+Windows, macOS, and Linux SYCL CI also install the visualization extra, but do
+not run the dedicated Xvfb rendering step.

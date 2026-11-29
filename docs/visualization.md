@@ -7,19 +7,16 @@ an intuitive picture of what the simulation will run.
 
 ## Requirements
 
-PyVista is required:
+Interactive preview and VTK screenshots require PyVista:
 
 ```bash
 pip install sphinxsim[visualization]
 ```
 
-For responsive persistent preview in interactive shell mode, install
-`pyvistaqt` with a Qt binding backend:
+The extra includes `pyvistaqt` for responsive persistent preview in interactive
+shell mode. PySide6 and QtPy are installed with the base package.
 
-```bash
-pip install pyvistaqt PySide6
-# alternatively: pip install pyvistaqt PyQt5
-```
+Optional high-quality path-traced rendering (`--renderer cycles` or **Render ▾** in the interactive preview dock) uses [Blender](https://www.blender.org/) 3.6 LTS or 4.x+ as an isolated background subprocess (`blender` on `PATH` or `SPHINXSIM_BLENDER_EXECUTABLE=/path/to/blender`), while portable Cycles scene bundles (`--save-bundle DIR`) can be exported with base `sphinxsim` alone (no Blender or PyVista required).
 
 The compiled C++ extension (`_sphinxsys_core_2d` or `_sphinxsys_core_3d`) is
 required for preview geometry generation. The preview always attempts to build
@@ -40,13 +37,175 @@ only the C++ projects may leave the Python binding out of date.
 | Inlet/Outlet oriented boxes | Wireframe | Red |
 | Constraint region oriented boxes | Wireframe | Yellow |
 | System domain bounding box | Wireframe | White (10 % opacity) |
-| Generated particles (`--with-particles`) | Points | White (per-body colour) |
+| Generated particles (`--with-particles`) | Points by default; optional sphere splats | Per-body colour |
 
 Each shape and oriented box is labelled with an annotation that includes:
 
 - **Body shapes**: material type, density, sound speed, thermal boundary type (when applicable).
 - **Oriented boxes**: BC type (emitter, bi-directional), inflow speed or pressure, and particle-relaxation constraints targeting that oriented box.
 - **Gravity**: shown in the lower-left corner when a gravity vector is defined.
+
+In the Qt-backed shell Preview and desktop session, hovering an annotation
+enlarges it. Clicking an annotation reveals and selects its corresponding
+configuration entry in the editor; this expands the entry's ancestors and
+clears the editor filter if needed to make the entry visible. These annotation
+links are not currently connected in the Workbench.
+
+## JSON editor menus
+
+The Qt-backed shell Preview and the [Workbench](workbench.md) use a searchable
+**Setting / Value** tree to edit the loaded configuration. Expand a group to
+find its fields, or use the filter to narrow the tree. Boolean, numeric and
+enumerated values use controls appropriate to their types.
+
+At the top of the shell Preview's **Simulation Properties** dock, two action menus sit above the property tree:
+
+- **Simulation ▾**: lifecycle controls (**Generate particles**, **Initialize simulation**, **Continue to run**, **Replay animation**).
+- **Render ▾**: high-quality Cycles output (**Render with Cycles…**, **Render fluid surface with Cycles…**, **Export Cycles scene bundle…**), capturing the live viewport camera, hidden bodies, clip planes, active field coloring, palette, and rescale range.
+
+### Right-click a setting
+
+Right-click a tree row to open its context menu. Actions depend on the selected
+row; unavailable actions are dimmed. A menu may contain:
+
+| Action | Use |
+|---|---|
+| **Copy value** | Copy a field or object as a JSON value. |
+| **Paste value** | Replace a field or object with a compatible clipboard value. Values are checked against the destination type; fixed-size vectors must have the expected number of components. Plain text is also accepted for string fields. |
+| **Add property** | Add an absent schema property to an object. Choose the property from the submenu, then edit its value. |
+| **Remove property** | Remove an existing removable property from an object. Required properties cannot be removed this way. |
+| **Add** | Add an entry to the selected list. |
+| **Add as** | Choose the type of a new list entry when the list supports multiple variants. |
+| **Duplicate** / **Remove** | Duplicate or remove the selected list entry. |
+| **Move up** / **Move down** | Reorder the selected list entry within its list. |
+| **Show annotation** | Show or hide the preview annotation associated with the selected entry, when present. |
+| **Show visualization** | Show or hide the rendered preview element associated with the selected entry, when present. |
+
+For example, to duplicate a body, expand the appropriate body list, right-click
+the body entry, choose **Duplicate**, and edit the new entry. To add an optional
+setting, right-click its parent object and choose it under **Add property**.
+Adding or duplicating an entry may require further edits before the configuration
+passes validation. The annotation and visualization toggles are enabled only
+when the selected entry has a corresponding bound preview element. The shell
+Preview and desktop session provide these bindings; the Workbench does not
+currently connect them. Errors are reported in the editor status area.
+
+### Tree menu, undo and saving
+
+Click the **Setting ▾** column header to open the tree menu:
+
+- **Expand** and **Collapse** change the tree display.
+- **Revert** undoes the latest local edit; `Ctrl+Z` also invokes undo.
+- **Reload** reads the configuration from disk. If there are unsaved changes,
+  the editor asks before discarding them.
+
+These menu actions change the editor draft, not the file immediately:
+
+- In the **shell Preview**, press `Ctrl+S` to validate and save the loaded JSON
+  and rebuild the preview. If validation or saving fails, the status area
+  reports the error and the file is not replaced. If saving succeeds but the
+  preview rebuild fails, the saved changes remain on disk and the error is
+  reported. Refreshing a preview that would discard unapplied edits asks for
+  confirmation.
+- In the **Workbench**, use **Validate** to check the draft, **Preview draft**
+  to visualize valid unsaved edits, or **Save + Preview** (`Ctrl+S`) to save
+  and refresh. Invalid edits leave the saved file and last valid scene intact.
+  Switching between the editor and Chat preserves the draft.
+
+When possible, saving preserves the existing JSON layout, numeric spelling and
+line endings rather than adding unchanged schema defaults.
+
+## Particle legend context menu
+
+In the Qt-backed shell Preview or Workbench canvas, right-click a body's
+**Particles** entry in the legend. Right-clicking and dragging remains a
+canvas gesture; use a click without dragging to open the menu.
+
+### Show or hide particles
+
+Toggle **Show particles** to hide or show that body's particle cloud. Its
+legend entry remains visible with a dimmed swatch when hidden, so it can be
+shown again. Hiding particles also hides that body's color bar. This affects
+only the display: it does not change the simulation or saved VTP files.
+
+### Particle representation
+
+Choose **Representation → Sphere splats** in a body's particle legend menu to
+render shaded, circular splats like ParaView's Sphere preset. **Points** is the
+default and restores the original display. The choice applies to that body and
+persists across its live and replayed frames in the same scene.
+
+The splat radius is half the configured particle spacing. If the spacing is
+unspecified, it is estimated from the particle cloud's bounds and point count.
+Rendering cost depends on the particle count, spacing, and graphics hardware.
+If spacing cannot be estimated for a later frame, that frame uses points and
+logs a warning; the splat selection is retried on subsequent frames. The
+selection resets when changing scenes.
+
+### Particle transparency
+
+Choose **Transparency → Opaque (0%)** or **5% transparent** for each body.
+The default is 5% transparent for both points and sphere splats. The choice
+persists across live and replayed frames in the same scene and resets when
+changing scenes.
+
+### Per-body particle clipping
+
+Choose **Clip particles → Enable clipping** to clip one body's particle cloud
+with a plane. Each body has an independent plane; **Configure clip plane...**
+sets its origin, normal, and whether to keep the opposite side. A new plane
+defaults to the center of that body's particle bounds, with an X-axis normal.
+Use the **+X**, **+Y**, and **+Z** buttons to set an axis-aligned normal.
+Particles are kept or hidden by their positions; sphere splats remain whole
+rather than being cut by the plane. Clipping is display-only: it does not alter
+body geometry, source VTP files, or simulation settings. The clip follows that
+body's particles across frames and representation changes, and resets when
+changing scenes.
+
+### Color particles by an output attribute
+
+Particles are colored by body by default. In the shell, use
+`preview --with-particles` followed by `initialize-simulation` to produce and
+display initial solver output. Then right-click a body's **Particles** legend
+entry and choose **Color by**, followed by an attribute such as **Pressure**
+or **Velocity magnitude**. The Workbench offers the same menu when displaying
+solver output. Generated-particle previews have the visibility option but do
+not yet offer **Color by**; their representation and transparency can still be
+changed.
+
+The submenu lists numeric scalar and vector point-data arrays present in that
+body's displayed solver snapshot, including integer arrays such as particle
+IDs. Vectors are colored by magnitude; matrices are not offered. The color bar
+identifies the body and variable. Select **Body color** to restore the default.
+
+Right-click a visible color bar and open **Color preset** to choose **Blue to
+red** (the default), **Viridis**, or **Grayscale**. The palette applies to that
+body, including points and sphere splats, and persists across its fields and
+frames in the same scene.
+
+Use **Rescale → Current range** to capture and keep the finite minimum and
+maximum measured from the displayed data (vector magnitudes for vector
+fields), rather than the configured scaling reference. Or use
+**Rescale → Prescribed range** to enter a minimum and maximum. The selected
+range applies to that body's selected field and is retained across incoming
+frames. Each body and field keeps its own choice until changed or a new config
+is loaded.
+
+By default, an attribute with a valid saved
+[scaling reference](#particle-scaling-metadata) uses `[-reference, reference]`
+for scalar colors and `[0, reference]` for vector magnitudes; values outside the
+range use the end colors. Without a valid reference, including in older files,
+the range is calculated from each frame's finite values and may change between
+frames. A range selected under **Rescale** overrides these defaults for that
+body and field. If the selected attribute is absent or has no finite values,
+the body temporarily uses its body color. The color and range selections are
+retained and applied again when the attribute returns.
+
+Visibility and color selections persist as frames change during a run and
+shell replay. Switching to another case or run resets them. The preview also
+shows the physical time stored in the displayed solver snapshots; if bodies
+are displaying different times, the overlay shows the latest physical time.
+Generated-particle iterations are not simulation times.
 
 ## CLI usage
 
@@ -56,9 +215,9 @@ Each shape and oriented box is labelled with an annotation that includes:
 sphinxsim preview path/to/config.json
 ```
 
-This opens an interactive PyVista window showing the geometry.  The original
-JSON file is passed directly to the C++ `SPHSimulation` — it is the single
-source of truth, no intermediate copy is written.
+This opens an interactive PyVista window showing the geometry. The preview
+writes a temporary runtime JSON from the validated configuration and uses it
+to build geometry; it does not modify the source JSON.
 
 ### Preview with generated particles
 
@@ -72,14 +231,32 @@ because particle generation can be expensive.
 
 When particles are shown:
 
-- Regular body shapes are hidden to keep the view clear.
+- Regular geometry shapes are hidden to keep the view clear.
 - Oriented boxes, constraints, observers, gravity, and all annotations remain visible.
 - One particle cloud is rendered per body, using the highest step VTP file
   (`BodyName_<step>.vtp` or `BodyName_ite_<step>.vtp`).
-- A small label shows the body name and step number for each particle cloud.
+- The legend identifies each particle cloud by body name. Solver snapshots
+  displayed during a live run or replay also show their physical time.
 
 This is useful for verifying particle distribution and spacing before running
 the full simulation.
+
+### Particle scaling metadata
+
+Particle VTP files produced by SPHinXsim include a `Float64` field-data value
+named `ScalingReference_<variable>` for each recorded variable with a known
+physical scaling reference (for example, `ScalingReference_Pressure` and
+`ScalingReference_Velocity`). The position reference is stored as
+`ScalingReference_Position`. These are characteristic magnitudes derived from
+the configuration's characteristic dimensions, not measured data ranges.
+Known dimensionless variables have a reference of `1`; unknown variables and
+particle IDs have no reference metadata. Without configured scaling, known
+references are `1`.
+
+Particle values in the files remain in physical units; the references are
+metadata and must not be applied to those values again. Older VTP files without
+these fields remain readable. This metadata does not change the default
+per-body particle colouring.
 
 ### Off-screen rendering
 
@@ -101,6 +278,77 @@ sphinxsim preview path/to/config.json -s preview.png
 Saves a screenshot of the preview to the specified file instead of opening an
 interactive window.  This automatically enables off-screen rendering, so
 `--off-screen` is implied and does not need to be passed separately.
+
+To render an off-screen screenshot of **completed or in-progress solver VTP output**
+(including scalar or vector magnitude coloring via `--color-by` and frame selection
+via `--frame latest|first|<index>`), use `sphinxsim results`:
+
+```bash
+sphinxsim results path/to/config.json --output-dir runs/run_01 --screenshot pressure.png --color-by Pressure --frame latest
+sphinxsim results path/to/config.json --output-dir runs/run_01 --screenshot t0.png --frame first
+```
+
+## High-quality ray-traced rendering with Blender Cycles
+
+Both `sphinxsim results` and `sphinxsim preview` (as well as `sphinxsim shell`, the interactive preview **Render ▾** menu, and MCP operations `results_summary` / `results_render`) integrate with **Blender's Cycles** path-tracing engine via an isolated Scene Bundle workflow (`scene.json` + content-addressed `.bin` buffers).
+
+Because SPHinXsim exports a self-contained binary scene bundle rather than importing `bpy` in-process, there are no Python version or native C++ library conflicts—and portable Cycles bundles can even be exported on headless HPC nodes where neither Blender nor PyVista is installed.
+
+### Requirements for Cycles rendering
+
+- **Local ray-traced rendering (`--renderer cycles`)**: Install Blender 3.6 LTS or 4.x and ensure `blender` is on `PATH` (or set `SPHINXSIM_BLENDER_EXECUTABLE=/path/to/blender`, or pass `--blender /path/to/blender`). GPU acceleration (`OPTIX`, `CUDA`, `HIP`, `ONEAPI`, `METAL`) and OpenImageDenoise (`OIDN`) are probed automatically with graceful CPU fallback.
+- **Portable bundle export (`--save-bundle DIR`)**: Works out of the box with base `sphinxsim` (NumPy + PySide6); neither Blender nor PyVista is required to export a bundle.
+
+### Rendering simulation results with Cycles
+
+```bash
+# Ray-trace analytical particle spheres colored by Velocity magnitude (with 2D Qt colorbar & time HUD)
+sphinxsim results case.json --output-dir runs/run_01 \
+  --renderer cycles --screenshot velocity_cycles.png \
+  --color-by Velocity --samples 128 --resolution 1920x1080
+
+# Reconstruct a smooth refractive water mesh via Blender Geometry Nodes + transparent film alpha
+sphinxsim results case.json --output-dir runs/run_01 \
+  --renderer cycles --fluid-surface --transparent-bg \
+  --screenshot dam_break_water.png --save-blend dam_break.blend
+
+# Render all solver snapshots as an animation frame sequence in a single Blender invocation
+sphinxsim results case.json --output-dir runs/run_01 \
+  --renderer cycles --frame all --screenshot renders/sequence
+
+# Headless cluster export (no Blender required on the compute node)
+sphinxsim results case.json --output-dir runs/run_01 \
+  --save-bundle ./cycles_bundle --color-by Pressure
+```
+
+### Rendering or exporting from the interactive preview
+
+1. **Interactive GUI (`Render ▾` menu)**: In `sphinxsim shell` (after running `preview`) or `sphinxsim preview --watch`, click **Render ▾** next to **Simulation ▾** in the **Simulation Properties** dock:
+   - **Render with Cycles…** — captures your exact live PyVista camera (`ORTHO` or `PERSP`), hidden bodies, active `Color by` field, palette (`Blue to red`, `Viridis`, `Grayscale`), custom rescale range, and per-body clip planes, then renders a denoised Cycles PNG (or offers to export a Scene Bundle if Blender is not installed locally).
+   - **Render fluid surface with Cycles…** — same live camera/clip state with procedural Geometry Nodes fluid surface reconstruction (`Points to Volume` → `Volume to Mesh`) for fluid bodies.
+   - **Export Cycles scene bundle…** — exports a self-contained directory (`scene.json` + `.bin` buffers) ready to render on any workstation with Blender.
+2. **Shell prompt**: While the interactive preview window is open in `sphinxsim shell`, running `preview --renderer cycles -s figure1.png` (or `preview --save-bundle ./bundle`) automatically captures your live interactive camera and particle visibility/clip state.
+
+### Cycles visual parity and shading
+
+- **Camera**: Maps VTK's `(camera_position, focal_point, view_up)` and vertical frustum (`sensor_fit="VERTICAL"`) 1-to-1 to Cycles (`ORTHO` for 2D cases, `PERSP` for 3D cases).
+- **Particles & Colormaps**: Uses native Cycles `PointCloud` analytical BVH spheres (`radius = 0.5 * particle_spacing`, with automatic `Mesh to Points` fallback on Blender 3.6 LTS) and `Attribute → Map Range → ColorRamp → Principled BSDF` shaders matching `ScalingReference_<field>` and interactive rescale ranges.
+- **Solid Walls & Lighting**: Enclosing solid walls use translucent acrylic shaders so interior fluid/continuum particles remain clearly lit, paired with scale-invariant directional studio lighting, a 3D ground shadow catcher, and a headless Qt 2D HUD compositor (`--no-overlay` to omit).
+
+### Live file and VTP watching (`--watch`)
+
+```bash
+sphinxsim preview path/to/config.json --watch
+sphinxsim preview path/to/config.json --watch --watch-output-dir runs/run_01
+```
+
+In `--watch` mode (available both as a direct CLI command and as `preview --watch`
+inside `sphinxsim shell`), the Qt-backed preview window polls `config.json` on disk
+and any specified output directory:
+
+- When `config.json` is modified externally (by an editor, CLI command, `ask`, or an external AI agent) and the docked property editor has **no unsaved local edits**, the property tree reloads and the geometry scene refreshes automatically.
+- If the docked property editor has **unsaved local edits**, local changes are preserved and a notice appears in the editor status bar until you save or reload.
+- When `--watch-output-dir` is provided (or active in the shell), new VTP snapshots stream onto the canvas automatically.
 
 Supported formats depend on your PyVista/VTK build, but typically include PNG,
 JPEG, and TIFF.
@@ -125,18 +373,13 @@ geometry from the current config.
 
 Notes:
 - `preview --screenshot ...` is one-shot and does not use the persistent window.
-- Persistent interactive mode relies on `pyvistaqt` plus a Qt backend (for
-   example `PySide6` or `PyQt5`).
-- In the Qt-backed persistent window, the full-height dark configuration editor on the right
-  presents JSON fields as a searchable property tree: setting names on the
-  left and editable value boxes on the right. It uses type-appropriate controls
-  for booleans, numbers, and common enumerations. A change is saved only when
-  you press `Ctrl+S`; it validates and atomically saves the currently loaded
-  JSON file before rebuilding the preview. Running `preview` asks for
-  confirmation before discarding unapplied editor changes. Loading a different
-  configuration and running `preview` rebinds the editor to that file.
-  If the persistent Preview window is closed, running `preview` again creates a
-  fresh window and reattaches the editor.
+- Persistent interactive mode relies on `pyvistaqt` and the base package's
+  PySide6 Qt backend.
+- See [JSON editor menus](#json-editor-menus) and [Particle legend context
+  menu](#particle-legend-context-menu) for editing and display controls.
+- Loading a different configuration and running `preview` rebinds the editor
+  to that file. If the persistent window is closed, running `preview` again
+  creates a fresh window and reattaches the editor.
 
 ```
 sphinxsim> load config.json
@@ -158,12 +401,15 @@ sphinxsim> preview --with-particles
    Building C++ geometry; bounds cache fallback will be used if VTP meshes are unavailable.
    Particle generation overlay is enabled (--with-particles).
 ✅ Preview used C++ geometry (VTP meshes).
+▶️ Replaying 100 particle frames at up to 25 FPS.
 
-sphinxsim> continue-to-run --refresh-interval 10
+sphinxsim> initialize-simulation
 ✅ Simulation built
 ✅ Simulation initialized
+
+sphinxsim> continue-to-run
 🚀 Running simulation...
-ℹ️ Preview checks for new snapshots every 10 seconds and plays each batch at up to 25 FPS.
+ℹ️ Preview checks for the latest body snapshots every 75 ms.
 ✅ Simulation completed successfully!
 ```
 
@@ -173,10 +419,10 @@ For the full preview-and-animate workflow, load a JSON config and run:
 sphinxsim> run --with-animation
 ```
 
-This performs `preview --with-particles` followed by `continue-to-run` on the
-same generated simulation. Plain `run` remains unchanged. Once the animated
+This performs `preview --with-particles`, `initialize-simulation`, and
+`continue-to-run` on the same generated simulation. Plain `run` remains unchanged. Once the animated
 run or a manual `continue-to-run` completes, enter `replay` to play its
-recorded particle snapshots again at up to 25 FPS:
+recorded simulation snapshots again at up to 25 FPS:
 
 ```text
 sphinxsim> replay
@@ -189,30 +435,34 @@ correct 2D/3D camera (including the orthographic XY view for 2D). Wait until
 camera framing fixed while the particle snapshots animate.
 
 `preview` requires a config to be loaded first (via `load` or `generate`).
+After particle generation, `preview --with-particles` automatically plays
+relaxation snapshots (`_ite_` files) in the Qt-backed preview. To play them
+again, including before initialization, enter `replay --relaxation`. If Qt
+playback is unavailable, the preview remains usable and reports a warning.
+Simulation playback and plain `replay` exclude relaxation snapshots.
+All playback reads the shared output directory, so older files of the same
+kind may also be included.
 
 After `preview --with-particles`, the shell retains the generated-particle
-`SPHSimulation` instance and its temporary runtime config for one immediate
-`continue-to-run`. This continues the same instance through
-`buildSimulation()`, `initializeSimulation()`, and `run()`, without generating
-particles again. Any other shell command discards the retained instance and its
-temporary config; use `run` when a fresh simulation from the saved config is
-intended.
+`SPHSimulation` instance and its temporary runtime config. The next command,
+`initialize-simulation`, builds and initializes that same instance, writes the
+initial body-state snapshots, and displays them without running the solver.
+`continue-to-run` then runs the initialized instance without generating
+particles or initializing again. `replay --relaxation` also preserves the
+instance, and initialization stops any active relaxation playback. Other shell
+commands discard the retained instance and its temporary config; use `run` when a fresh simulation from the
+saved config is intended. If displaying the initialized snapshots fails, the
+error is reported and the initialized simulation remains available for
+`continue-to-run`.
 
-`continue-to-run` accepts an optional wall-clock refresh interval:
-
-```text
-sphinxsim> continue-to-run --refresh-interval 2.5
-```
-
-The default interval is `10` seconds and the value must be greater than zero.
-At each interval, the preview collects all available body-state VTP snapshots
-and plays them in sequence at up to 25 FPS. It then waits for another interval
-before collecting the next batch, allowing slower simulations to produce
-more output between playback batches. A snapshot is loaded only after its file
-size and modification time remain stable across checks, avoiding reads while
-the solver is still writing it. This uses `pyvistaqt` plus `PySide6` or
-`PyQt5`; without a Qt-backed persistent preview, the simulation still
-continues but the window cannot refresh its particles live.
+`continue-to-run` checks for new snapshots every 75 ms. At each check, the
+preview looks up the latest complete body-state VTP
+for every body and refreshes any body with a newer file. It does not queue
+older frames for playback, so the view stays close to the current simulation
+state. Incomplete files are retried on the next check. This uses `pyvistaqt`
+with the base package's PySide6 Qt backend. If a persistent preview cannot be
+opened, the simulation still continues but the window cannot refresh its
+particles live.
 
 ## Python API
 

@@ -57,6 +57,7 @@ class GeometricOperationType(str, Enum):
 
 
 class BodyShapeType(str, Enum):
+    DEFAULT = "default"
     BOX = "box"
     BOUNDING_BOX = "bounding_box"
     EXPANDED_BOX = "expanded_box"
@@ -105,6 +106,7 @@ class FluidBoundaryConditionType(str, Enum):
 class BodyConstraintType(str, Enum):
     FIXED = "fixed"
     SIMBODY = "simbody"
+    KINEMATIC_CONTROLLED = "kinematic_controlled"
 
 
 class CharacteristicDimensionConfig(BaseModel):
@@ -154,22 +156,27 @@ class TransformConfig(BaseModel):
 
 class PrimitiveConfig(BaseModel):
     name: str = Field(..., min_length=1)
-    type: Literal["box", "bounding_box"]
+    type: Literal["box", "bounding_box", "circle"]
     half_size: Optional[List[float]] = Field(default=None, min_length=2, max_length=3)
     transform: Optional[TransformConfig] = None
     lower_bound: Optional[List[float]] = Field(default=None, min_length=2, max_length=3)
     upper_bound: Optional[List[float]] = Field(default=None, min_length=2, max_length=3)
+    center: Optional[List[float]] = Field(default=None, min_length=2, max_length=2)
+    radius: Optional[float] = Field(default=None, gt=0)
+    resolution: Optional[int] = Field(default=None, gt=0)
 
     @model_validator(mode="after")
     def _validate_primitive(self) -> "PrimitiveConfig":
         if self.type == "box":
             if self.half_size is None or self.transform is None:
                 raise ValueError("box primitive requires half_size and transform")
-        else:
+        elif self.type == "bounding_box":
             if self.lower_bound is None or self.upper_bound is None:
                 raise ValueError("bounding_box primitive requires lower_bound and upper_bound")
             if len(self.lower_bound) != len(self.upper_bound):
                 raise ValueError("bounding_box primitive dimensionality must match")
+        elif self.center is None or self.radius is None or self.resolution is None:
+            raise ValueError("circle primitive requires center, radius and resolution")
         return self
 
 
@@ -223,8 +230,11 @@ class MultiPolygonEntryConfig(BaseModel):
             if self.inner_box is None or self.thickness is None:
                 raise ValueError("multipolygon container_box requires inner_box and thickness")
         elif self.type == MultiPolygonPrimitiveType.CIRCLE:
-            if self.center is None or self.radius is None or self.resolution is None:
-                raise ValueError("multipolygon circle requires center, radius and resolution")
+            if self.primitive:
+                if self.center is not None or self.radius is not None or self.resolution is not None:
+                    raise ValueError("multipolygon circle requires either primitive or inline circle fields")
+            elif self.center is None or self.radius is None or self.resolution is None:
+                raise ValueError("multipolygon circle requires primitive or center, radius and resolution")
         elif self.type == MultiPolygonPrimitiveType.TRIANGLE:
             if self.half_size is None or self.transform is None:
                 raise ValueError("multipolygon triangle requires half_size and transform")
@@ -269,6 +279,29 @@ class ShapeConfig(BaseModel):
 
     @model_validator(mode="after")
     def _validate_type_fields(self) -> "ShapeConfig":
+        if self.type == BodyShapeType.DEFAULT:
+            geometry_fields = (
+                self.primitive,
+                self.lower_bound,
+                self.upper_bound,
+                self.half_size,
+                self.transform,
+                self.original,
+                self.expansion,
+                self.thickness,
+                self.sub_shapes,
+                self.operations,
+                self.polygons,
+                self.radius,
+                self.half_height,
+                self.file_name,
+                self.translation,
+                self.scale,
+            )
+            if any(value is not None and value != [] for value in geometry_fields):
+                raise ValueError("default shape must not define geometry fields")
+            return self
+
         if self.type == BodyShapeType.BOX:
             if not self.primitive and (self.half_size is None or self.transform is None):
                 raise ValueError("box shape requires primitive or half_size and transform")
@@ -444,6 +477,11 @@ class RelaxationBodyConfig(BaseModel):
 
     level_set: Optional[dict] = None
     dependent_bodies: List[str] = Field(default_factory=list)
+    randomization: float = Field(
+        default=0.25,
+        allow_inf_nan=False,
+        description="Initial random displacement factor relative to the body's minimum particle spacing.",
+    )
 
     @model_validator(mode="after")
     def _warn_unknown_fields(self) -> "RelaxationBodyConfig":
@@ -1038,10 +1076,28 @@ class BodyConstraintConfig(BaseModel):
     mobilized_body: Optional[str] = None
     velocity: Optional[List[float]] = Field(default=None, min_length=2, max_length=3)
     angular_velocity: Optional[float] = None
+    lower_offset_bound: Optional[List[float]] = Field(default=None, min_length=2, max_length=3)
+    upper_offset_bound: Optional[List[float]] = Field(default=None, min_length=2, max_length=3)
 
     @model_validator(mode="after")
     def _validate_constraint_type(self) -> "BodyConstraintConfig":
         if self.type == BodyConstraintType.FIXED:
+            return self
+        if self.type == BodyConstraintType.KINEMATIC_CONTROLLED:
+            if (self.lower_offset_bound is None) != (self.upper_offset_bound is None):
+                raise ValueError(
+                    "kinematic_controlled constraint requires both lower_offset_bound and upper_offset_bound when bounded"
+                )
+            if self.lower_offset_bound is not None and self.upper_offset_bound is not None:
+                if len(self.lower_offset_bound) != len(self.upper_offset_bound):
+                    raise ValueError(
+                        "kinematic_controlled offset bounds dimensionality must match"
+                    )
+                for lo, hi in zip(self.lower_offset_bound, self.upper_offset_bound):
+                    if hi < lo:
+                        raise ValueError(
+                            "kinematic_controlled upper_offset_bound must be >= lower_offset_bound"
+                        )
             return self
         if self.mobilized_body is None or self.angular_velocity is None:
             raise ValueError("simbody constraint requires mobilized_body and angular_velocity")
@@ -1101,7 +1157,7 @@ class SimulationConfig(BaseModel):
                 dims.add(len(shape.transform.translation))
 
         for primitive in self.geometries.primitives:
-            for vec in (primitive.half_size, primitive.lower_bound, primitive.upper_bound):
+            for vec in (primitive.half_size, primitive.lower_bound, primitive.upper_bound, primitive.center):
                 if vec is not None:
                     dims.add(len(vec))
             if primitive.transform is not None:
@@ -1119,8 +1175,13 @@ class SimulationConfig(BaseModel):
                 dims.add(len(position))
 
         for constraint in self.body_constraints:
-            if constraint.velocity is not None:
-                dims.add(len(constraint.velocity))
+            for vec in (
+                constraint.velocity,
+                constraint.lower_offset_bound,
+                constraint.upper_offset_bound,
+            ):
+                if vec is not None:
+                    dims.add(len(vec))
 
         for solid_body in self.solid_bodies:
             if solid_body.material.active_strain is not None:
@@ -1348,11 +1409,20 @@ class SimulationConfig(BaseModel):
 
         # Body-constraint references
         real_body_names = {body.name for body in self.continuum_bodies} | {body.name for body in self.solid_bodies}
+        solid_body_by_name = {body.name: body for body in self.solid_bodies}
         for constraint in self.body_constraints:
             if constraint.body_name not in real_body_names:
                 raise ValueError("body_constraints body_name must reference an existing continuum/solid body")
             if constraint.region is not None and constraint.region not in oriented_box_names:
                 raise ValueError("body_constraints region must reference an existing oriented box name")
+            if (
+                constraint.type == BodyConstraintType.KINEMATIC_CONTROLLED
+                and constraint.body_name in solid_body_by_name
+                and not solid_body_by_name[constraint.body_name].is_moving
+            ):
+                raise ValueError(
+                    f"kinematic_controlled solid body '{constraint.body_name}' requires is_moving=true"
+                )
 
         # Initial-condition references
         initial_condition_body_names = fluid_names | real_body_names

@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
+import copy
 import json
+import math
 import os
 import sys
 import tempfile
 import warnings
 from pathlib import Path
 from threading import Thread
-from typing import Any
+from typing import Any, Callable
 
 from sphinxsim.config.schemas import SimulationConfig
 from sphinxsim.json_editor import JsonEditorMixin
@@ -30,6 +32,20 @@ def _find_project_root(start: str | None = None) -> str:
 
 PROJECT_ROOT = Path(_find_project_root())
 _LIVE_PREVIEW_MAX_FPS = 25
+_LIVE_REFRESH_INTERVAL_MS = 75
+
+
+def _remove_temporary_file(path: Path | None, purpose: str) -> None:
+    if path is None:
+        return
+    try:
+        path.unlink(missing_ok=True)
+    except OSError as exc:
+        warnings.warn(
+            f"Could not remove temporary {purpose} file {path}: {exc}",
+            RuntimeWarning,
+            stacklevel=2,
+        )
 
 
 def _write_validated_config(
@@ -49,16 +65,12 @@ def _write_validated_config(
             dir=path.parent,
             delete=False,
         ) as temporary_file:
-            temporary_file.write(content)
             temporary_path = Path(temporary_file.name)
-        os.replace(temporary_path, path)
-    except Exception:
-        if temporary_path is not None:
-            try:
-                temporary_path.unlink(missing_ok=True)
-            except OSError:
-                pass
-        raise
+            temporary_file.write(content)
+        os.replace(temporary_file.name, path)
+        temporary_path = None
+    finally:
+        _remove_temporary_file(temporary_path, "configuration")
     return content
 
 
@@ -75,22 +87,28 @@ class _ShellPreviewRuntime(JsonEditorMixin):
         self.plotter: Any | None = None
         self.last_signature: str | None = None
         self._using_background_plotter = False
+        self._preview_spatial_dim: int | None = None
         self._hover_interactor: Any | None = None
         self._hover_observer_tag: Any | None = None
+        self._annotation_click_observer_tag: Any | None = None
         self._json_editor: Any | None = None
+        self._particle_visibility: Any | None = None
+        self._particle_menu_filter: Any | None = None
+        self._particle_time_display: Any | None = None
+        self._particle_scene_path: Path | None = None
+        self._particle_scene_generation = 0
+        self._particle_scene_config_signature: str | None = None
         self._pending_simulation: Any | None = None
         self._pending_runtime_config_path: Path | None = None
+        self._pending_initialized = False
         self._live_run_thread: Thread | None = None
         self._live_refresh_timer: Any | None = None
-        self._live_run_finished = False
-        self._live_run_completion_woken = False
         self._live_output_dir: Path | None = None
         self._live_particle_body_names: set[str] = set()
         self._live_particle_colours: dict[str, Any] = {}
-        self._live_particle_versions: dict[str, float] = {}
-        self._live_particle_file_states: dict[Path, tuple[int, int]] = {}
+        self._live_particle_versions: dict[str, Any] = {}
+        self._live_result_catalog: Any | None = None
         self._live_playback_queue: list[tuple[float, dict[str, Path]]] = []
-        self._live_refresh_interval_ms = round(10.0 * 1000)
         self._live_replay_mode = False
         self._animation_output_dir: Path | None = None
         self._animation_particle_body_names: set[str] = set()
@@ -98,16 +116,43 @@ class _ShellPreviewRuntime(JsonEditorMixin):
         self._animation_config: SimulationConfig | None = None
         self._animation_config_path: Path | None = None
         self._animation_run_completed = False
+        self._watch_timer: Any | None = None
+        self._watch_config_path: Path | None = None
+        self._watch_config_digest: str | None = None
+        self._watch_output_dir: Path | None = None
+        self._watch_with_particles = False
+        self._watch_particle_versions: dict[str, Any] = {}
+        self._watch_particle_colours: dict[str, Any] = {}
+        self._watch_result_catalog: Any | None = None
+        self._agent_observer: Any | None = None
+        self._watching_guard = False
+        self._last_vtp_dir: Path | None = None
+        self._last_particle_vtps: dict[str, Path] = {}
+        self._last_shape_bounds: dict[str, Any] | None = None
+        self._last_config: SimulationConfig | None = None
+        self._last_config_path: Path | None = None
 
     def _reset_preview_state(self) -> None:
         """Forget all state associated with a closed preview window."""
         self._remove_hover_observer()
+        self.stop_file_watch()
         self._stop_live_refresh()
         self.discard_pending_simulation()
+        self._agent_observer = None
         self.plotter = None
+        self._particle_time_display = None
         self._json_editor = None
+        self._particle_visibility = None
+        self._particle_menu_filter = None
+        self._particle_scene_path = None
+        self._particle_scene_config_signature = None
         self.last_signature = None
         self._using_background_plotter = False
+        self._last_vtp_dir = None
+        self._last_particle_vtps = {}
+        self._last_shape_bounds = None
+        self._last_config = None
+        self._last_config_path = None
 
     def _on_preview_window_closed(self, *_args: Any) -> None:
         """Handle a user closing the Qt window outside the shell command loop."""
@@ -138,15 +183,240 @@ class _ShellPreviewRuntime(JsonEditorMixin):
     def discard_pending_simulation(self) -> None:
         """Release a simulation retained by ``preview --with-particles``."""
         self._pending_simulation = None
+        self._pending_initialized = False
         runtime_config_path = self._pending_runtime_config_path
         self._pending_runtime_config_path = None
-        if runtime_config_path is not None:
-            try:
-                runtime_config_path.unlink(missing_ok=True)
-            except OSError:
-                pass
+        _remove_temporary_file(runtime_config_path, "preview configuration")
 
-    def _stop_live_refresh(self) -> None:
+    def stop_file_watch(self) -> None:
+        """Stop polling a watched configuration file and output directory."""
+        timer = self._watch_timer
+        self._watch_timer = None
+        if timer is not None:
+            try:
+                timer.stop()
+            except Exception:
+                pass
+        self._watch_config_path = None
+        self._watch_config_digest = None
+        self._watch_output_dir = None
+        self._watch_particle_versions = {}
+        self._watch_particle_colours = {}
+        self._watch_result_catalog = None
+
+    @staticmethod
+    def _digest_file(path: Path) -> str | None:
+        import hashlib
+
+        try:
+            return hashlib.sha256(path.read_bytes()).hexdigest()
+        except OSError:
+            return None
+
+    def _update_watch_colours(self, config: SimulationConfig) -> None:
+        from sphinxsim.visualization.preview import _body_colour
+
+        bodies = config.fluid_bodies + config.continuum_bodies + config.solid_bodies
+        self._watch_particle_colours = {
+            body.name: _body_colour(body.name, config) for body in bodies
+        }
+
+    def check_watched_files(self) -> bool:
+        """Poll watched ``config.json`` and ``output_dir`` once; return True if updated."""
+        if self._watching_guard:
+            return False
+        self._watching_guard = True
+        changed = False
+        try:
+            if self._agent_observer is not None and self.plotter is not None:
+                try:
+                    self._agent_observer.tick()
+                    return True
+                except Exception:
+                    return False
+
+            config_path = self._watch_config_path
+            if config_path is not None and config_path.is_file():
+                digest = self._digest_file(config_path)
+                if digest is not None and digest != self._watch_config_digest:
+                    editor = self._json_editor
+                    is_dirty = (
+                        editor.get("is_dirty")
+                        if isinstance(editor, dict)
+                        else None
+                    )
+                    if callable(is_dirty) and is_dirty():
+                        status = editor.get("status") if isinstance(editor, dict) else None
+                        if status is not None:
+                            status.setText(
+                                "External change detected on disk. Reload or save when ready."
+                            )
+                    else:
+                        try:
+                            from sphinxsim.config.migrations import migrate_legacy_configuration
+                            from sphinxsim.runtime.physics import check_config
+
+                            raw = migrate_legacy_configuration(
+                                json.loads(config_path.read_text(encoding="utf-8"))
+                            )
+                            normalized, _ = check_config(raw)
+                            updated_cfg = SimulationConfig.model_validate(normalized)
+                            self._watch_config_digest = digest
+                            self._update_watch_colours(updated_cfg)
+                            rc = self.show_or_update(
+                                updated_cfg,
+                                resolved_config_path=config_path,
+                                with_particles=self._watch_with_particles,
+                                force=True,
+                            )
+                            if rc == 0:
+                                changed = True
+                        except Exception as exc:
+                            print(
+                                f"⚠️ Watched config {config_path} has errors; retaining last valid scene: {exc}",
+                                file=sys.stderr,
+                            )
+                            self._watch_config_digest = digest
+
+            output_dir = self._watch_output_dir
+            if (
+                output_dir is not None
+                and self.plotter is not None
+                and output_dir.exists()
+                and self._watch_particle_colours
+            ):
+                from sphinxsim.visualization.live_particles import refresh_particle_actors
+
+                if self._watch_result_catalog is None:
+                    from sphinxsim.results import ResultCatalog
+
+                    self._watch_result_catalog = ResultCatalog()
+                if self._particle_time_display is None:
+                    from sphinxsim.visualization.particle_time import ParticleTimeDisplay
+
+                    self._particle_time_display = ParticleTimeDisplay(self.plotter)
+                before = dict(self._watch_particle_versions)
+                refresh_particle_actors(
+                    self.plotter,
+                    output_dir,
+                    self._watch_particle_colours,
+                    self._watch_particle_versions,
+                    self._watch_result_catalog,
+                    self._particle_visibility,
+                    self._particle_time_display,
+                )
+                if self._watch_particle_versions != before:
+                    try:
+                        self.plotter.render()
+                    except Exception:
+                        pass
+                    changed = True
+            return changed
+        finally:
+            self._watching_guard = False
+
+    def start_file_watch(
+        self,
+        config_path: Path,
+        *,
+        config: SimulationConfig | None = None,
+        output_dir: Path | None = None,
+        with_particles: bool = False,
+        interval_ms: int = 500,
+    ) -> bool:
+        """Start watching *config_path* and optional *output_dir* for disk updates."""
+        self.stop_file_watch()
+        self._agent_observer = None
+        resolved = Path(config_path).resolve()
+        self._watch_config_path = resolved
+        self._watch_config_digest = self._digest_file(resolved)
+        self._watch_output_dir = Path(output_dir).resolve() if output_dir is not None else None
+        self._watch_with_particles = with_particles
+        self._watch_particle_versions = {}
+        if config is not None:
+            self._update_watch_colours(config)
+        elif resolved.is_file():
+            try:
+                from sphinxsim.config.migrations import migrate_legacy_configuration
+                from sphinxsim.runtime.physics import check_config
+
+                normalized, _ = check_config(
+                    migrate_legacy_configuration(json.loads(resolved.read_text(encoding="utf-8")))
+                )
+                self._update_watch_colours(SimulationConfig.model_validate(normalized))
+            except Exception:
+                self._watch_particle_colours = {}
+
+        if self._watch_output_dir is not None and self.plotter is not None:
+            self.check_watched_files()
+
+        if not self._using_background_plotter or self.plotter is None:
+            return False
+        try:
+            from qtpy import QtCore
+        except ImportError:
+            return False
+        timer = QtCore.QTimer()
+        timer.setInterval(max(100, int(interval_ms)))
+        timer.timeout.connect(self.check_watched_files)
+        timer.start()
+        self._watch_timer = timer
+        return True
+
+    def observe_agent_workflow(self, workspace: Path, workflow_id: str) -> int:
+        """Observe an AgentCAE workflow directly inside the persistent shell preview."""
+        from sphinxsim.visualization.agent_preview import (
+            AgentPreviewObserver,
+            WorkflowPreviewSource,
+        )
+
+        resolved_workspace = Path(workspace).resolve()
+        workflow_file = resolved_workspace / "store/workflows" / workflow_id / "workflow.json"
+        if not workflow_file.is_file():
+            raise ValueError(f"Workflow {workflow_id!r} not found in {resolved_workspace}")
+        source = WorkflowPreviewSource(resolved_workspace, workflow_id)
+
+        if self.plotter is None:
+            if sys.platform.startswith("linux"):
+                os.environ.setdefault("QT_QPA_PLATFORM", "xcb")
+            from pyvistaqt import BackgroundPlotter
+            from sphinxsim.visualization.particle_visibility import (
+                ParticleVisibility,
+                install_particle_menu,
+            )
+
+            self.plotter = BackgroundPlotter(
+                title=f"SPHinXsim - Agent Preview ({workflow_id})",
+                show=True,
+                shape=(1, 2),
+                border=False,
+                window_size=(1400, 800),
+                update_app_icon=False,
+            )
+            self._using_background_plotter = True
+            self._watch_preview_window_close()
+            self._particle_visibility = ParticleVisibility(self.plotter)
+            self._particle_menu_filter = install_particle_menu(
+                self.plotter, self._particle_visibility
+            )
+
+        self.stop_file_watch()
+        self._stop_live_refresh()
+        self._agent_observer = AgentPreviewObserver(
+            source, self.plotter, PROJECT_ROOT, self._particle_visibility
+        )
+        self.check_watched_files()
+        if self._using_background_plotter:
+            from qtpy import QtCore
+
+            timer = QtCore.QTimer()
+            timer.setInterval(750)
+            timer.timeout.connect(self.check_watched_files)
+            timer.start()
+            self._watch_timer = timer
+        return 0
+
+    def _stop_live_refresh(self, *, preserve_context: bool = False) -> None:
         timer = self._live_refresh_timer
         self._live_refresh_timer = None
         if timer is not None:
@@ -154,118 +424,87 @@ class _ShellPreviewRuntime(JsonEditorMixin):
                 timer.stop()
             except Exception:
                 pass
-        self._live_output_dir = None
-        self._live_run_finished = False
-        self._live_run_completion_woken = False
-        self._live_particle_body_names = set()
-        self._live_particle_colours = {}
+        if not preserve_context:
+            self._live_output_dir = None
+            self._live_particle_body_names = set()
+            self._live_particle_colours = {}
+        self._live_result_catalog = None
         self._live_particle_versions = {}
-        self._live_particle_file_states = {}
         self._live_playback_queue = []
         self._live_replay_mode = False
 
     def _refresh_live_particles(self) -> None:
-        """Play a stable snapshot batch or an explicitly requested replay."""
+        """Refresh the latest body snapshots or advance an explicitly requested replay."""
         if self.plotter is None or self._live_output_dir is None:
             return
 
-        from sphinxsim.visualization.preview import _PARTICLE_POINT_SIZE, _particle_label
-
         try:
-            import pyvista as pv
+            import pyvista  # noqa: F401
         except ImportError:
             return
 
-        if self._live_replay_mode and not self._live_playback_queue:
-            self._stop_live_refresh()
+        if not self._live_replay_mode:
+            from sphinxsim.visualization.live_particles import refresh_particle_actors
+
+            if self._live_result_catalog is None:
+                from sphinxsim.results import ResultCatalog
+
+                self._live_result_catalog = ResultCatalog()
+            previous_versions = self._live_particle_versions.copy()
+            refresh_particle_actors(
+                self.plotter,
+                self._live_output_dir,
+                self._live_particle_colours,
+                self._live_particle_versions,
+                self._live_result_catalog,
+                self._particle_visibility,
+                self._particle_time_display,
+            )
+            if self._live_particle_versions != previous_versions:
+                self.plotter.render()
+            thread = self._live_run_thread
+            if thread is not None and not thread.is_alive():
+                self._stop_live_refresh()
+                self._live_run_thread = None
             return
 
-        if not self._live_replay_mode and not self._live_playback_queue:
-            batch: dict[float, dict[str, Path]] = {}
-            has_unstable_snapshot = False
-            for vtp_path in self._live_output_dir.glob("*.vtp"):
-                for body_name in self._live_particle_body_names:
-                    prefix = f"{body_name}_"
-                    if not vtp_path.stem.startswith(prefix):
-                        continue
-                    suffix = vtp_path.stem[len(prefix):]
-                    if suffix.startswith("ite_"):
-                        suffix = suffix[len("ite_"):]
-                    try:
-                        sequence = float(suffix)
-                    except ValueError:
-                        break
-                    if sequence <= self._live_particle_versions.get(body_name, float("-inf")):
-                        break
-                    try:
-                        stat = vtp_path.stat()
-                    except OSError:
-                        break
-                    file_state = (stat.st_size, stat.st_mtime_ns)
-                    if (
-                        not self._live_run_finished
-                        and self._live_particle_file_states.get(vtp_path)
-                        != file_state
-                    ):
-                        self._live_particle_file_states[vtp_path] = file_state
-                        has_unstable_snapshot = True
-                        break
-                    batch.setdefault(sequence, {})[body_name] = vtp_path
-                    break
+        if self._live_replay_mode and not self._live_playback_queue:
+            self._stop_live_refresh(preserve_context=True)
+            return
 
-            self._live_playback_queue = [
-                (sequence, body_snapshots)
-                for sequence, body_snapshots in sorted(batch.items())
-            ]
-            for sequence, body_snapshots in self._live_playback_queue:
-                for body_name in body_snapshots:
-                    self._live_particle_versions[body_name] = sequence
-
-            timer = self._live_refresh_timer
-            if self._live_playback_queue and timer is not None:
-                timer.setInterval(round(1000 / _LIVE_PREVIEW_MAX_FPS))
-            elif not self._live_playback_queue:
-                thread = self._live_run_thread
-                if thread is not None and not thread.is_alive() and not has_unstable_snapshot:
-                    self._stop_live_refresh()
-                    self._live_run_thread = None
-                return
+        from sphinxsim.visualization.live_particles import add_or_update_particle_actor
 
         _, body_snapshots = self._live_playback_queue.pop(0)
+        updated = False
         for body_name, vtp_path in body_snapshots.items():
             try:
                 with warnings.catch_warnings():
                     warnings.filterwarnings("ignore", message=".*vtkXMLPolyDataReader.*")
+                    import pyvista as pv
                     mesh = pv.read(str(vtp_path))
             except Exception:
                 continue
             if getattr(mesh, "n_points", None) == 0:
                 continue
-            self.plotter.add_mesh(
+            updated = True
+            actor = add_or_update_particle_actor(
+                self.plotter,
+                body_name,
                 mesh,
-                name=f"particle-preview-{body_name}",
-                color=self._live_particle_colours.get(body_name),
-                opacity=0.95,
-                style="points",
-                point_size=_PARTICLE_POINT_SIZE,
-                label=_particle_label(body_name),
-                reset_camera=False,
+                self._live_particle_colours.get(body_name),
             )
+            generation = vtp_path.stem[len(body_name) + 1:].startswith("ite_")
+            if self._particle_visibility is not None:
+                self._particle_visibility.add_actor(body_name, actor, mesh, initialized=not generation)
+            self._update_particle_time(body_name, mesh, generation=generation)
+        if updated:
+            self.plotter.render()
 
         if self._live_replay_mode and not self._live_playback_queue:
-            self._stop_live_refresh()
+            self._stop_live_refresh(preserve_context=True)
             print("✅ Particle animation replay completed.")
-        elif not self._live_playback_queue:
-            timer = self._live_refresh_timer
-            if timer is not None:
-                timer.setInterval(self._live_refresh_interval_ms)
 
-            thread = self._live_run_thread
-            if thread is not None and not thread.is_alive():
-                self._stop_live_refresh()
-                self._live_run_thread = None
-
-    def _start_live_refresh(self, refresh_interval: float) -> None:
+    def _start_live_refresh(self) -> None:
         timer = self._live_refresh_timer
         if timer is not None:
             try:
@@ -274,12 +513,11 @@ class _ShellPreviewRuntime(JsonEditorMixin):
                 pass
         self._live_refresh_timer = None
         self._live_particle_versions = {}
-        self._live_particle_file_states = {}
+        from sphinxsim.results import ResultCatalog
+
+        self._live_result_catalog = ResultCatalog()
         self._live_playback_queue = []
         self._live_replay_mode = False
-        self._live_run_finished = False
-        self._live_run_completion_woken = False
-        self._live_refresh_interval_ms = round(refresh_interval * 1000)
         if not self._using_background_plotter or self.plotter is None:
             return
         try:
@@ -287,38 +525,54 @@ class _ShellPreviewRuntime(JsonEditorMixin):
         except ImportError:
             return
         timer = QtCore.QTimer()
-        timer.setInterval(round(refresh_interval * 1000))
+        timer.setInterval(_LIVE_REFRESH_INTERVAL_MS)
         timer.timeout.connect(self._refresh_live_particles)
         timer.start()
         self._live_refresh_timer = timer
-        if self._live_output_dir is not None:
-            for vtp_path in self._live_output_dir.glob("*.vtp"):
-                try:
-                    stat = vtp_path.stat()
-                except OSError:
-                    continue
-                self._live_particle_file_states[vtp_path] = (stat.st_size, stat.st_mtime_ns)
 
-    def replay_animation(self) -> int:
-        """Replay all recorded particle snapshots at no more than 25 FPS."""
+    def replay_animation(self, *, relaxation: bool = False, _automatic: bool = False) -> int:
+        """Replay simulation or relaxation snapshots at no more than 25 FPS."""
+        def unavailable(message: str) -> int:
+            prefix = "⚠️ Relaxation playback unavailable:" if _automatic else "❌"
+            print(f"{prefix} {message}", file=sys.stderr)
+            return 1
+
         thread = self._live_run_thread
         if thread is not None and thread.is_alive():
-            print("❌ Wait for the simulation to finish before replaying.", file=sys.stderr)
-            return 1
-        if not self._animation_run_completed:
-            print("❌ Complete a successful animated run before replaying.", file=sys.stderr)
-            return 1
+            return unavailable("Wait for the simulation to finish before replaying.")
+        if not relaxation and not self._animation_run_completed:
+            return unavailable("Complete a successful animated run before replaying.")
         if self._animation_output_dir is None or not self._animation_particle_body_names:
-            print(
+            return unavailable(
                 "No particle animation is available. Run 'run --with-animation', "
-                "or run 'preview --with-particles' followed by 'continue-to-run'.",
-                file=sys.stderr,
+                "or run 'preview --with-particles', 'initialize-simulation', "
+                "and 'continue-to-run'."
             )
-            return 1
+        snapshots: dict[float, dict[str, Path]] = {}
+        for vtp_path in self._animation_output_dir.glob("*.vtp"):
+            for body_name in sorted(self._animation_particle_body_names, key=len, reverse=True):
+                prefix = f"{body_name}_"
+                if not vtp_path.stem.startswith(prefix):
+                    continue
+                suffix = vtp_path.stem[len(prefix):]
+                generation = suffix.startswith("ite_")
+                if generation != relaxation:
+                    break
+                try:
+                    sequence = float(suffix[4:] if generation else suffix)
+                except ValueError:
+                    break
+                if math.isfinite(sequence):
+                    snapshots.setdefault(sequence, {})[body_name] = vtp_path
+                break
+
+        if not snapshots:
+            kind = "relaxation" if relaxation else "simulation"
+            return unavailable(f"No {kind} particle snapshots found in {self._animation_output_dir}.")
+
         if self.plotter is None:
             if self._animation_config is None or self._animation_config_path is None:
-                print("❌ The configuration for this particle animation is unavailable.", file=sys.stderr)
-                return 1
+                return unavailable("The configuration for this particle animation is unavailable.")
             rc = self.show_or_update(
                 self._animation_config,
                 resolved_config_path=self._animation_config_path,
@@ -327,38 +581,15 @@ class _ShellPreviewRuntime(JsonEditorMixin):
             )
             if rc != 0:
                 return rc
-        elif not self._using_background_plotter:
-            print("❌ Animation replay requires the Qt-backed persistent preview.", file=sys.stderr)
-            return 1
+        if not self._using_background_plotter:
+            return unavailable("Animation replay requires the Qt-backed persistent preview.")
 
         try:
             from qtpy import QtCore
         except ImportError as exc:
-            print(
-                f"❌ Animation replay requires Qt (`pyvistaqt` with `PySide6` or `PyQt5`): {exc}",
-                file=sys.stderr,
+            return unavailable(
+                f"Animation replay requires Qt (`pyvistaqt` with `PySide6` or `PyQt5`): {exc}"
             )
-            return 1
-
-        snapshots: dict[float, dict[str, Path]] = {}
-        for vtp_path in self._animation_output_dir.glob("*.vtp"):
-            for body_name in self._animation_particle_body_names:
-                prefix = f"{body_name}_"
-                if not vtp_path.stem.startswith(prefix):
-                    continue
-                suffix = vtp_path.stem[len(prefix):]
-                if suffix.startswith("ite_"):
-                    suffix = suffix[len("ite_"):]
-                try:
-                    sequence = float(suffix)
-                except ValueError:
-                    break
-                snapshots.setdefault(sequence, {})[body_name] = vtp_path
-                break
-
-        if not snapshots:
-            print(f"❌ No particle snapshots found in {self._animation_output_dir}.", file=sys.stderr)
-            return 1
 
         self._stop_live_refresh()
         self._live_output_dir = self._animation_output_dir
@@ -384,32 +615,90 @@ class _ShellPreviewRuntime(JsonEditorMixin):
         )
         return 0
 
-    def continue_to_run(self, refresh_interval: float = 10.0) -> int:
-        """Run the retained simulation and play its particle snapshots at a capped rate."""
+    def initialize_simulation(self) -> int:
+        """Build and initialize the retained simulation without running it."""
         simulation = self._pending_simulation
-        runtime_config_path = self._pending_runtime_config_path
-        self._pending_simulation = None
-        self._pending_runtime_config_path = None
         if simulation is None:
-            if runtime_config_path is not None:
-                try:
-                    runtime_config_path.unlink(missing_ok=True)
-                except OSError:
-                    pass
             print(
                 "No particle-preview simulation is available. Run 'preview --with-particles' first.",
                 file=sys.stderr,
             )
             return 1
+        if self._pending_initialized:
+            print("Simulation is already initialized. Run 'continue-to-run' to start it.", file=sys.stderr)
+            return 1
 
+        self._stop_live_refresh(preserve_context=True)
         try:
             self._animation_run_completed = False
             simulation.buildSimulation()
             print("✅ Simulation built")
             simulation.initializeSimulation()
             print("✅ Simulation initialized")
+        except Exception as exc:
+            self.discard_pending_simulation()
+            print(f"❌ Simulation initialization failed: {exc}", file=sys.stderr)
+            return 1
+
+        self._pending_initialized = True
+        if self.plotter is not None:
+            try:
+                self._show_initialized_particles()
+            except (ImportError, OSError, ValueError, RuntimeError) as exc:
+                print(f"❌ Could not display initialized particles: {exc}", file=sys.stderr)
+                return 1
+        return 0
+
+    def _show_initialized_particles(self) -> None:
+        from sphinxsim.results import ResultCatalog, read_particle_mesh
+        from sphinxsim.visualization.live_particles import add_or_update_particle_actor
+
+        if self._live_output_dir is None:
+            raise RuntimeError("The simulation output directory is unavailable.")
+        frames = ResultCatalog().latest(self._live_output_dir, sorted(self._live_particle_body_names))
+        if not frames:
+            raise RuntimeError(f"No initial body-state snapshots found in {self._live_output_dir}.")
+        for body_name, frame in frames.items():
+            mesh = read_particle_mesh(frame.path)
+            actor = add_or_update_particle_actor(
+                self.plotter,
+                body_name,
+                mesh,
+                self._live_particle_colours.get(body_name),
+            )
+            if self._particle_visibility is not None:
+                self._particle_visibility.add_actor(body_name, actor, mesh, initialized=True)
+            self._update_particle_time(body_name, mesh)
+        self.plotter.render()
+
+    def _update_particle_time(self, body: str, mesh: Any, *, generation: bool = False) -> None:
+        if self._particle_time_display is None:
+            from sphinxsim.visualization.particle_time import ParticleTimeDisplay
+
+            self._particle_time_display = ParticleTimeDisplay(self.plotter)
+        self._particle_time_display.update(body, mesh, generation=generation)
+
+    def continue_to_run(self) -> int:
+        """Run the initialized simulation and refresh the latest particle snapshots."""
+        simulation = self._pending_simulation
+        if simulation is None or not self._pending_initialized:
+            print(
+                "No initialized simulation is available. Run 'preview --with-particles' "
+                "then 'initialize-simulation' first.",
+                file=sys.stderr,
+            )
+            return 1
+        runtime_config_path = self._pending_runtime_config_path
+        self._pending_simulation = None
+        self._pending_runtime_config_path = None
+        self._pending_initialized = False
+        previous_thread = self._live_run_thread
+        run_thread: Thread | None = None
+        run_started = False
+
+        try:
             print("\n🚀 Running simulation...")
-            self._start_live_refresh(refresh_interval)
+            self._start_live_refresh()
 
             def run_simulation() -> None:
                 try:
@@ -419,32 +708,25 @@ class _ShellPreviewRuntime(JsonEditorMixin):
                 except Exception as exc:
                     print(f"❌ Continued run failed: {exc}", file=sys.stderr)
                 finally:
-                    self._live_run_finished = True
-                    if runtime_config_path is not None:
-                        try:
-                            runtime_config_path.unlink(missing_ok=True)
-                        except OSError:
-                            pass
+                    _remove_temporary_file(runtime_config_path, "preview configuration")
 
-            self._live_run_thread = Thread(target=run_simulation, daemon=True)
-            self._live_run_thread.start()
+            run_thread = Thread(target=run_simulation, daemon=True)
+            self._live_run_thread = run_thread
+            run_thread.start()
+            run_started = True
             print(
-                f"ℹ️ Preview checks for new snapshots every {refresh_interval:g} seconds "
-                f"and plays each batch at up to {_LIVE_PREVIEW_MAX_FPS} FPS."
+                f"ℹ️ Preview checks for the latest body snapshots every "
+                f"{_LIVE_REFRESH_INTERVAL_MS} ms."
             )
             return 0
         except Exception as exc:
             print(f"❌ Continued run failed: {exc}", file=sys.stderr)
             return 1
         finally:
-            if self._live_run_thread is None:
-                del simulation
-                if runtime_config_path is not None:
-                    try:
-                        runtime_config_path.unlink(missing_ok=True)
-                    except OSError:
-                        pass
-
+            if not run_started:
+                if self._live_run_thread is run_thread:
+                    self._live_run_thread = previous_thread
+                _remove_temporary_file(runtime_config_path, "preview configuration")
 
     def pump_ui_events(self) -> None:
         """Keep the persistent preview responsive while shell work blocks."""
@@ -456,7 +738,6 @@ class _ShellPreviewRuntime(JsonEditorMixin):
                 app = getattr(self.plotter, "app", None)
                 if app is not None and hasattr(app, "processEvents"):
                     app.processEvents()
-                    self._wake_live_refresh_after_run()
                     return
 
                 try:
@@ -471,7 +752,6 @@ class _ShellPreviewRuntime(JsonEditorMixin):
                     app = QApplication.instance()
                     if app is not None:
                         app.processEvents()
-                        self._wake_live_refresh_after_run()
                         return
 
             if hasattr(self.plotter, "render"):
@@ -479,22 +759,15 @@ class _ShellPreviewRuntime(JsonEditorMixin):
         except Exception:
             pass
 
-    def _wake_live_refresh_after_run(self) -> None:
-        """Poll completed-run snapshots promptly while the shell awaits input."""
-        timer = self._live_refresh_timer
-        if (
-            self._live_run_finished
-            and timer is not None
-            and not self._live_run_completion_woken
-        ):
-            timer.setInterval(round(1000 / _LIVE_PREVIEW_MAX_FPS))
-            self._live_run_completion_woken = True
-
     @staticmethod
     def _set_label_font_size(actor: Any, size: int) -> bool:
         try:
             mapper = actor.GetMapper()
-            text_prop = mapper.GetLabelTextProperty()
+            if hasattr(mapper, "GetLabelTextProperty"):
+                text_prop = mapper.GetLabelTextProperty()
+            else:
+                connection = mapper.GetInputConnection(0, 0)
+                text_prop = connection.GetProducer().GetTextProperty()
             text_prop.SetFontSize(int(size))
             if hasattr(mapper, "Modified"):
                 mapper.Modified()
@@ -509,6 +782,8 @@ class _ShellPreviewRuntime(JsonEditorMixin):
             return entry.get("actor")
 
         actor = entry.get("actor")
+        get_visibility = getattr(actor, "GetVisibility", None)
+        visible = bool(get_visibility()) if callable(get_visibility) else True
         if actor is not None:
             try:
                 self.plotter.remove_actor(actor, render=False)
@@ -534,21 +809,31 @@ class _ShellPreviewRuntime(JsonEditorMixin):
                 font_size=int(font_size),
                 text_color=text_color,
                 always_visible=True,
+                **entry.get("label_options", {}),
             )
         except Exception:
             return actor
 
+        if new_actor is not None:
+            new_actor.SetVisibility(visible)
         entry["actor"] = new_actor
         return new_actor
 
     def _remove_hover_observer(self) -> None:
-        if self._hover_interactor is not None and self._hover_observer_tag is not None:
-            try:
-                self._hover_interactor.RemoveObserver(self._hover_observer_tag)
-            except Exception:
-                pass
+        if self._hover_interactor is not None:
+            for tag in (
+                self._hover_observer_tag,
+                self._annotation_click_observer_tag,
+            ):
+                if tag is None:
+                    continue
+                try:
+                    self._hover_interactor.RemoveObserver(tag)
+                except Exception:
+                    pass
         self._hover_interactor = None
         self._hover_observer_tag = None
+        self._annotation_click_observer_tag = None
 
     def _install_annotation_hover(self, visualizer: Any) -> None:
         self._remove_hover_observer()
@@ -580,6 +865,7 @@ class _ShellPreviewRuntime(JsonEditorMixin):
         spec_entries: list[dict[str, Any]] = []
         hover_coordinate = vtk.vtkCoordinate()
         hover_coordinate.SetCoordinateSystemToWorld()
+        hover_installed = False
 
         def _apply_size(spec_index: int, font_size: int) -> None:
             entry = spec_entries[spec_index]
@@ -590,6 +876,12 @@ class _ShellPreviewRuntime(JsonEditorMixin):
             rebuilt_actor = self._rebuild_label_actor(entry, font_size)
             if rebuilt_actor is not None:
                 entry["actor"] = rebuilt_actor
+                if hover_installed:
+                    editor = self._json_editor
+                    set_elements = editor.get("set_preview_elements") if isinstance(editor, dict) else None
+                    elements = getattr(visualizer, "preview_element_actors", None)
+                    if callable(set_elements) and isinstance(elements, dict):
+                        set_elements(elements)
 
         for entry in entries:
             actor = entry.get("actor") if isinstance(entry, dict) else None
@@ -623,17 +915,15 @@ class _ShellPreviewRuntime(JsonEditorMixin):
             pad = 6.0
             return (dx - pad, dy - pad, dx + width + pad, dy + height + pad)
 
-        def _on_mouse_move(caller: Any, event: Any) -> None:
-            nonlocal active_spec_index
-            try:
-                x, y = interactor.GetEventPosition()
-            except Exception:
-                return
-
+        def _annotation_at_position(x: float, y: float) -> int | None:
             new_spec_index: int | None = None
             best_inside_score = float("inf")
             best_anchor_distance_sq = float(16 * 16)
             for idx, entry in enumerate(spec_entries):
+                actor = entry.get("actor")
+                get_visibility = getattr(actor, "GetVisibility", None)
+                if callable(get_visibility) and not get_visibility():
+                    continue
                 points = entry.get("points") or []
                 if not points:
                     continue
@@ -649,10 +939,10 @@ class _ShellPreviewRuntime(JsonEditorMixin):
                     continue
 
                 left, bottom, right, top = _estimate_label_bounds(entry, float(dx), float(dy))
-                if left <= float(x) <= right and bottom <= float(y) <= top:
+                if left <= x <= right and bottom <= y <= top:
                     center_x = 0.5 * (left + right)
                     center_y = 0.5 * (bottom + top)
-                    inside_score = (center_x - float(x)) ** 2 + (center_y - float(y)) ** 2
+                    inside_score = (center_x - x) ** 2 + (center_y - y) ** 2
                     if inside_score < best_inside_score:
                         best_inside_score = inside_score
                         new_spec_index = idx
@@ -661,11 +951,20 @@ class _ShellPreviewRuntime(JsonEditorMixin):
                 if new_spec_index is not None:
                     continue
 
-                # Fallback around anchor when cursor is close but outside text box.
-                distance_sq = (float(dx) - float(x)) ** 2 + (float(dy) - float(y)) ** 2
+                distance_sq = (float(dx) - x) ** 2 + (float(dy) - y) ** 2
                 if distance_sq <= best_anchor_distance_sq:
                     best_anchor_distance_sq = distance_sq
                     new_spec_index = idx
+            return new_spec_index
+
+        def _on_mouse_move(caller: Any, event: Any) -> None:
+            nonlocal active_spec_index
+            try:
+                x, y = interactor.GetEventPosition()
+            except Exception:
+                return
+
+            new_spec_index = _annotation_at_position(float(x), float(y))
 
             if new_spec_index == active_spec_index:
                 return
@@ -680,13 +979,35 @@ class _ShellPreviewRuntime(JsonEditorMixin):
 
             active_spec_index = new_spec_index
 
+        def _on_left_button_press(caller: Any, event: Any) -> None:
+            try:
+                x, y = interactor.GetEventPosition()
+            except Exception:
+                return
+
+            spec_index = _annotation_at_position(float(x), float(y))
+            if spec_index is None:
+                return
+            config_path = spec_entries[spec_index].get("config_path")
+            editor = self._json_editor
+            reveal_path = editor.get("reveal_path") if isinstance(editor, dict) else None
+            if config_path and callable(reveal_path):
+                reveal_path(config_path)
+
         try:
             tag = interactor.AddObserver("MouseMoveEvent", _on_mouse_move)
         except Exception:
             return
 
+        try:
+            click_tag = interactor.AddObserver("LeftButtonPressEvent", _on_left_button_press)
+        except Exception:
+            click_tag = None
+
         self._hover_interactor = interactor
         self._hover_observer_tag = tag
+        self._annotation_click_observer_tag = click_tag
+        hover_installed = True
 
     def _is_unchanged(
         self,
@@ -707,6 +1028,271 @@ class _ShellPreviewRuntime(JsonEditorMixin):
         unchanged = signature == self.last_signature
         self.last_signature = signature
         return unchanged
+
+    def _simulation_properties_actions(
+        self,
+    ) -> list[tuple[str, str, Callable[[], int], Callable[[], bool]]]:
+        return [
+            (
+                "generate-particles",
+                "Generate particles",
+                self._generate_particles_from_editor,
+                self._can_generate_particles,
+            ),
+            (
+                "initialize-simulation",
+                "Initialize simulation",
+                self.initialize_simulation,
+                lambda: self._pending_simulation is not None
+                and not self._pending_initialized,
+            ),
+            (
+                "continue-to-run",
+                "Continue to run",
+                self.continue_to_run,
+                lambda: self._pending_simulation is not None
+                and self._pending_initialized,
+            ),
+            (
+                "replay-animation",
+                "Replay animation",
+                self.replay_animation,
+                lambda: self._animation_run_completed
+                and self._animation_output_dir is not None
+                and bool(self._animation_particle_body_names)
+                and not (
+                    self._live_run_thread is not None
+                    and self._live_run_thread.is_alive()
+                ),
+            ),
+        ]
+
+    def _render_menu_actions(
+        self,
+    ) -> list[tuple[str, str, Callable[[], int], Callable[[], bool]]]:
+        return [
+            (
+                "cycles-render",
+                "Render with Cycles…",
+                lambda: self._interactive_cycles_action(fluid_surface=False, bundle_only=False),
+                lambda: self._last_config is not None and self._last_config_path is not None,
+            ),
+            (
+                "cycles-fluid-surface",
+                "Render fluid surface with Cycles…",
+                lambda: self._interactive_cycles_action(fluid_surface=True, bundle_only=False),
+                lambda: self._last_config is not None
+                and self._last_config_path is not None
+                and bool(getattr(self._last_config, "fluid_bodies", ())),
+            ),
+            (
+                "cycles-export-bundle",
+                "Export Cycles scene bundle…",
+                lambda: self._interactive_cycles_action(fluid_surface=False, bundle_only=True),
+                lambda: self._last_config is not None and self._last_config_path is not None,
+            ),
+        ]
+
+    def _active_particle_vtp_map(self) -> dict[str, Path]:
+        """Collect the most recent VTP file per body displayed in the active preview."""
+        versions = self._live_particle_versions or self._watch_particle_versions
+        if versions:
+            out: dict[str, Path] = {}
+            for body, ver in versions.items():
+                if isinstance(ver, tuple) and ver and Path(str(ver[0])).is_file():
+                    out[body] = Path(str(ver[0]))
+            if out:
+                return out
+        return {b: p for b, p in self._last_particle_vtps.items() if p.is_file()}
+
+    def export_or_render_cycles(
+        self,
+        *,
+        screenshot_path: str | Path | None = None,
+        save_bundle: str | Path | None = None,
+        save_blend: str | Path | None = None,
+        color_by: str | None = None,
+        samples: int = 64,
+        resolution: str | tuple[int, int] | None = None,
+        fluid_surface: bool = False,
+        transparent_bg: bool = False,
+        apply_overlay: bool = True,
+        blender_executable: str | Path | None = None,
+    ) -> dict[str, Any]:
+        """Export or render the live interactive preview state via Blender Cycles."""
+        from sphinxsim.visualization.cycles_export import CyclesSceneState
+        from sphinxsim.visualization.cycles_runner import render_preview_with_cycles
+
+        if self._last_config is None or self._last_config_path is None:
+            raise RuntimeError("No active preview scene is loaded to export or render.")
+
+        live_state = CyclesSceneState.from_particle_visibility(
+            self._particle_visibility,
+            camera_state=self._capture_camera_state(),
+        )
+        particle_map = self._active_particle_vtp_map()
+        vtp_source = self._last_vtp_dir or self._live_output_dir or self._watch_output_dir or self._animation_output_dir
+        return render_preview_with_cycles(
+            self._last_config,
+            self._last_config_path,
+            project_root=PROJECT_ROOT,
+            screenshot_path=screenshot_path,
+            save_bundle=save_bundle,
+            save_blend=save_blend,
+            with_particles=bool(particle_map),
+            vtp_dir=vtp_source,
+            particle_vtps=particle_map or None,
+            shape_bounds=self._last_shape_bounds,
+            scene_state=live_state,
+            color_by=color_by,
+            samples=samples,
+            resolution=resolution,
+            fluid_surface=fluid_surface,
+            transparent_bg=transparent_bg,
+            apply_overlay=apply_overlay,
+            blender_executable=blender_executable,
+        )
+
+    def _interactive_cycles_action(self, *, fluid_surface: bool, bundle_only: bool) -> int:
+        from qtpy import QtWidgets
+        from sphinxsim.visualization.cycles_runner import find_blender_executable
+
+        parent = getattr(self.plotter, "app_window", None)
+        status = self._json_editor.get("status") if isinstance(self._json_editor, dict) else None
+        blender_bin = None if bundle_only else find_blender_executable()
+
+        if bundle_only or blender_bin is None:
+            if not bundle_only and blender_bin is None:
+                reply = QtWidgets.QMessageBox.question(
+                    parent,
+                    "Blender Not Found Locally",
+                    "Blender was not found on PATH (or SPHINXSIM_BLENDER_EXECUTABLE).\n\n"
+                    "Would you like to export a portable Cycles Scene Bundle directory instead?",
+                )
+                if reply != QtWidgets.QMessageBox.StandardButton.Yes:
+                    return 0
+            chosen_dir = QtWidgets.QFileDialog.getExistingDirectory(
+                parent,
+                "Select Destination Directory for Cycles Scene Bundle",
+                str(self._last_config_path.parent if self._last_config_path else Path.cwd()),
+            )
+            if not chosen_dir:
+                return 0
+            try:
+                res = self.export_or_render_cycles(
+                    save_bundle=chosen_dir,
+                    fluid_surface=fluid_surface,
+                )
+                msg = f"Exported Cycles bundle to {res['bundle_dir']}"
+                if status is not None:
+                    status.setText(msg)
+                print(f"📦 {msg}\n   Render with: {res['render_command']}")
+                return 0
+            except Exception as exc:
+                if status is not None:
+                    status.setText(f"Cycles export failed: {exc}")
+                QtWidgets.QMessageBox.warning(parent, "Cycles Export Error", str(exc))
+                return 1
+
+        default_file = str(
+            (self._last_config_path.parent if self._last_config_path else Path.cwd()) / "cycles_render.png"
+        )
+        chosen_file, _ = QtWidgets.QFileDialog.getSaveFileName(
+            parent,
+            "Save Blender Cycles Render",
+            default_file,
+            "PNG Images (*.png)",
+        )
+        if not chosen_file:
+            return 0
+        if not chosen_file.lower().endswith(".png"):
+            chosen_file += ".png"
+        if status is not None:
+            status.setText("Rendering with Blender Cycles…")
+        self.pump_ui_events()
+        try:
+            res = self.export_or_render_cycles(
+                screenshot_path=chosen_file,
+                fluid_surface=fluid_surface,
+                blender_executable=blender_bin,
+            )
+            msg = f"Saved Cycles render ({res.get('backend', 'CPU')}) to {res['file']}"
+            if status is not None:
+                status.setText(msg)
+            print(f"📸 {msg}")
+            return 0
+        except Exception as exc:
+            if status is not None:
+                status.setText(f"Cycles render failed: {exc}")
+            QtWidgets.QMessageBox.warning(parent, "Cycles Render Error", str(exc))
+            return 1
+
+    def _can_generate_particles(self) -> bool:
+        editor = self._json_editor
+        get_config_path = editor.get("config_path") if isinstance(editor, dict) else None
+        if not callable(get_config_path):
+            return False
+        try:
+            return Path(get_config_path()).is_file()
+        except (OSError, TypeError, ValueError):
+            return False
+
+    def _generate_particles_from_editor(self) -> int:
+        editor = self._json_editor
+        get_config_path = editor.get("config_path") if isinstance(editor, dict) else None
+        if not callable(get_config_path):
+            return 1
+        try:
+            config_path = Path(get_config_path())
+            config = SimulationConfig.model_validate_json(
+                config_path.read_text(encoding="utf-8")
+            )
+        except (OSError, TypeError, ValueError) as exc:
+            message = f"Could not load configuration for particle generation: {exc}"
+            status = editor.get("status")
+            if status is not None:
+                status.setText(message)
+            print(f"❌ {message}", file=sys.stderr)
+            return 1
+        return self.show_or_update(
+            config,
+            resolved_config_path=config_path,
+            with_particles=True,
+            force=True,
+        )
+
+    def _capture_camera_state(self) -> dict[str, Any] | None:
+        if self.plotter is None:
+            return None
+        try:
+            camera_position = self.plotter.camera_position
+            position = tuple(
+                tuple(float(coordinate) for coordinate in point)
+                for point in camera_position
+            )
+            if len(position) != 3:
+                return None
+            camera = self.plotter.camera
+            return {
+                "position": position,
+                "parallel_projection": bool(camera.parallel_projection),
+                "parallel_scale": float(camera.parallel_scale),
+                "view_angle": float(camera.view_angle),
+            }
+        except (AttributeError, RuntimeError, TypeError, ValueError):
+            return None
+
+    def _restore_camera_state(self, state: dict[str, Any] | None) -> None:
+        if self.plotter is None or state is None:
+            return
+        try:
+            camera = self.plotter.camera
+            camera.parallel_projection = state["parallel_projection"]
+            camera.parallel_scale = state["parallel_scale"]
+            camera.view_angle = state["view_angle"]
+            self.plotter.camera_position = copy.deepcopy(state["position"])
+        except (AttributeError, RuntimeError, TypeError, ValueError):
+            return
 
     def show_or_update(
         self,
@@ -731,6 +1317,8 @@ class _ShellPreviewRuntime(JsonEditorMixin):
                 config,
                 config_path=resolved_config_path,
                 with_particles=with_particles,
+                simulation_actions=self._simulation_properties_actions(),
+                render_actions=self._render_menu_actions(),
             )
             if not editor_refreshed:
                 print("Preview canceled; unapplied editor changes were preserved.")
@@ -754,6 +1342,12 @@ class _ShellPreviewRuntime(JsonEditorMixin):
         )
 
         ndim = visualizer._spatial_dim()
+        preserve_camera = (
+            self.plotter is not None
+            and self._using_background_plotter
+            and self._preview_spatial_dim == ndim
+        )
+        camera_state = self._capture_camera_state() if preserve_camera else None
         vtp_dir: Path | None = None
         latest_particle_vtps: dict[str, Path] = {}
 
@@ -762,7 +1356,14 @@ class _ShellPreviewRuntime(JsonEditorMixin):
             # falls back to cached bounds and still renders the scene.
             vtp_dir = visualizer._try_build_geometries(ndim, with_particles=with_particles)
             if with_particles:
-                latest_particle_vtps = visualizer._discover_latest_particle_vtps(vtp_dir)
+                latest_particle_vtps = visualizer._discover_latest_particle_vtps(
+                    vtp_dir, generation_only=True
+                )
+            self._last_vtp_dir = vtp_dir
+            self._last_particle_vtps = dict(latest_particle_vtps)
+            self._last_shape_bounds = getattr(visualizer, "_shape_bounds_cache", None)
+            self._last_config = config
+            self._last_config_path = resolved_config_path
             ensure_geometry_available = getattr(
                 visualizer, "_ensure_shape_geometry_available", None
             )
@@ -822,9 +1423,30 @@ class _ShellPreviewRuntime(JsonEditorMixin):
                     config,
                     config_path=resolved_config_path,
                     with_particles=with_particles,
+                    simulation_actions=self._simulation_properties_actions(),
+                    render_actions=self._render_menu_actions(),
                 )
+                from qtpy import QtWidgets
+                if isinstance(self.plotter, QtWidgets.QWidget):
+                    from sphinxsim.visualization.particle_visibility import (
+                        ParticleVisibility, install_particle_menu,
+                    )
+                    self._particle_visibility = ParticleVisibility(self.plotter)
+                    self._particle_menu_filter = install_particle_menu(
+                        self.plotter, self._particle_visibility
+                    )
 
+            if self._particle_time_display is not None:
+                self._particle_time_display.reset()
             self.plotter.clear()
+            editor = self._json_editor
+            set_preview_elements = (
+                editor.get("set_preview_elements")
+                if isinstance(editor, dict)
+                else None
+            )
+            if callable(set_preview_elements):
+                set_preview_elements({})
             configure_layout = getattr(visualizer, "_configure_layout", None)
             if configure_layout is not None:
                 configure_layout(self.plotter)
@@ -832,9 +1454,29 @@ class _ShellPreviewRuntime(JsonEditorMixin):
             if draw_sidebar is not None:
                 draw_sidebar(self.plotter)
             visualizer._populate_plotter(self.plotter, vtp_dir, latest_particle_vtps)
+            if self._particle_visibility is not None:
+                config_signature = json.dumps(
+                    config.model_dump(exclude_none=True), sort_keys=True
+                )
+                if (
+                    resolved_config_path != self._particle_scene_path
+                    or config_signature != self._particle_scene_config_signature
+                    or with_particles
+                ):
+                    self._particle_scene_generation += 1
+                    self._particle_scene_path = resolved_config_path
+                    self._particle_scene_config_signature = config_signature
+                self._particle_visibility.set_scene(
+                    ("preview", self._particle_scene_generation), config, visualizer.legend_actor
+                )
+                for body_name in sorted(latest_particle_vtps):
+                    actor = self.plotter.renderer.actors.get(f"particle-preview-{body_name}")
+                    if actor is not None:
+                        self._particle_visibility.add_actor(body_name, actor)
             ensure_shapes_rendered = getattr(visualizer, "_ensure_shapes_rendered", None)
             if ensure_shapes_rendered is not None:
                 ensure_shapes_rendered()
+            self.discard_pending_simulation()
             if with_particles:
                 self._animation_run_completed = False
                 pending_simulation = visualizer.take_particle_simulation()
@@ -845,6 +1487,7 @@ class _ShellPreviewRuntime(JsonEditorMixin):
                         self._pending_simulation,
                         self._pending_runtime_config_path,
                     ) = pending_simulation
+                    self._pending_initialized = False
                     self._live_output_dir = vtp_dir or (
                         PROJECT_ROOT / ".build-temp" / "test_simulation" / "output"
                     )
@@ -866,20 +1509,14 @@ class _ShellPreviewRuntime(JsonEditorMixin):
             if configure_layout is not None:
                 configure_layout(self.plotter)
             visualizer._configure_default_view(self.plotter, ndim)
+            if preserve_camera:
+                self._restore_camera_state(camera_state)
             self.plotter.add_axes()
             self.plotter.show_grid(font_size=10, color=(0.25, 0.25, 0.25), bold=False)
 
-            if vtp_dir:
-                mode_label = "VTP geometry"
-            elif visualizer.used_cpp_bounds:
-                mode_label = "C++ bounds fallback"
-            else:
-                mode_label = "No C++ geometry"
-            dim_label = "2-D" if ndim == 2 else "3-D"
-            sim_type_label = config.simulation_type.value.replace("_", " ").title()
-            config_info = f"{dim_label}  •  {sim_type_label}  •  {mode_label}"
-            visualizer._add_config_info_text(self.plotter, config_info, ndim)
             self._install_annotation_hover(visualizer)
+            if callable(set_preview_elements):
+                set_preview_elements(visualizer.preview_element_actors)
 
             if not self._using_background_plotter:
                 try:
@@ -892,6 +1529,9 @@ class _ShellPreviewRuntime(JsonEditorMixin):
                 self.plotter.render()
             except Exception:
                 pass
+            self._preview_spatial_dim = ndim
+            if with_particles and self._pending_simulation is not None:
+                self.replay_animation(relaxation=True, _automatic=True)
             return 0
         except ImportError as exc:
             self.last_signature = None

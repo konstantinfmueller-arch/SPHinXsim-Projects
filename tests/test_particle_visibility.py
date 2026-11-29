@@ -1,0 +1,564 @@
+"""Particle legend controls and visibility across actor updates."""
+
+import json
+import os
+from pathlib import Path
+from unittest.mock import MagicMock
+
+import pytest
+
+from sphinxsim.config.schemas import SimulationConfig
+from sphinxsim.visualization.particle_visibility import ParticleVisibility, install_particle_menu
+
+
+CASE = Path(__file__).parent / "test_simulation/test_2d_simulation/data/column_collapse.json"
+
+pytestmark = pytest.mark.skipif(
+    os.environ.get("SPHINXSIM_DESKTOP_TESTS") != "1",
+    reason="Real Qt/VTK rendering requires a display; Linux CI runs this under Xvfb",
+)
+
+
+def test_hidden_particle_does_not_change_other_legend_text_pixels():
+    np = pytest.importorskip("numpy")
+    pv = pytest.importorskip("pyvista")
+    config = SimulationConfig.model_validate_json(CASE.read_text(encoding="utf-8"))
+    plotter = pv.Plotter(off_screen=True, window_size=(800, 600))
+    controller = ParticleVisibility(plotter)
+    controller.set_scene("run", config)
+    try:
+        controller.add_actor("GranularBody", MagicMock())
+        controller.add_actor("WallBoundary", MagicMock())
+        plotter.show(auto_close=False, interactive_update=True)
+        before = plotter.screenshot(return_img=True)
+        controller.set_visible("GranularBody", False)
+        after = plotter.screenshot(return_img=True)
+        renderer = plotter.renderers[0]
+        left, bottom = controller.legend.GetPositionCoordinate().GetComputedDisplayValue(renderer)
+        right, top = controller.legend.GetPosition2Coordinate().GetComputedDisplayValue(renderer)
+        height = before.shape[0]
+        second_row = np.s_[height - (top + bottom) // 2:height - bottom, left:right]
+        assert np.array_equal(before[second_row], after[second_row])
+    finally:
+        plotter.close()
+
+
+@pytest.mark.parametrize("surface", ["workbench", "shell"])
+def test_particle_legend_menu_and_actor_replacement(surface):
+    pv = pytest.importorskip("pyvista")
+    np = pytest.importorskip("numpy")
+    pytest.importorskip("pyvistaqt")
+    pytest.importorskip("PySide6")
+    from PySide6 import QtCore, QtTest, QtWidgets
+    from pyvistaqt import BackgroundPlotter
+    from sphinxsim.ui.workbench.viewport import PreviewViewport
+
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    if surface == "workbench":
+        plotter = PreviewViewport()
+        plotter.resize(800, 600)
+        plotter.show()
+    else:
+        plotter = BackgroundPlotter(show=True, window_size=(800, 600), auto_update=False)
+    controller = ParticleVisibility(plotter)
+    event_filter = install_particle_menu(plotter, controller)
+    config = SimulationConfig.model_validate_json(CASE.read_text(encoding="utf-8"))
+    controller.set_scene("first-run", config)
+    try:
+        first = plotter.add_mesh(pv.Sphere(), name="particle-preview-GranularBody")
+        second = plotter.add_mesh(pv.Sphere(center=(2, 0, 0)), name="particle-preview-WallBoundary")
+        controller.add_actor("GranularBody", first)
+        controller.add_actor("WallBoundary", second)
+        plotter.render()
+        app.processEvents()
+
+        renderer = plotter.renderers[0]
+        left, bottom = controller.legend.GetPositionCoordinate().GetComputedDoubleDisplayValue(renderer)
+        right, top = controller.legend.GetPosition2Coordinate().GetComputedDoubleDisplayValue(renderer)
+        x = (left + right) / 2
+        y = top - (top - bottom) / 4
+        assert controller.body_at(x, y) == "GranularBody"
+        assert controller.body_at(x, bottom + (top - bottom) / 4) == "WallBoundary"
+        assert controller.body_at(left - 1, y) is None
+        width, height = plotter.render_window.GetSize()
+        pos = QtCore.QPoint(round(x * plotter.width() / width),
+                            round((height - y) * plotter.height() / height))
+        QtTest.QTest.mousePress(plotter, QtCore.Qt.MouseButton.RightButton, pos=pos)
+        drag_end = pos + QtCore.QPoint(30, 30)
+        QtTest.QTest.mouseMove(plotter, drag_end)
+        QtTest.QTest.mouseRelease(plotter, QtCore.Qt.MouseButton.RightButton, pos=drag_end)
+        QtTest.QTest.qWait(20)
+        assert event_filter.menu is None
+        QtTest.QTest.mouseClick(plotter, QtCore.Qt.MouseButton.RightButton, pos=pos)
+        QtTest.QTest.qWait(50)
+        menu = event_filter.menu
+        assert menu is not None and menu.isVisible()
+        action = menu.actions()[0]
+        assert action.text() == "Show particles" and action.isChecked()
+        clipping = menu.findChild(QtWidgets.QMenu, "sphinxsim-particle-clipping")
+        assert clipping is not None
+        clip_action = next(
+            item for item in clipping.actions()
+            if item.objectName() == "sphinxsim-particle-clip-enabled"
+        )
+        assert not clip_action.isChecked()
+        clip_action.trigger()
+        assert "GranularBody" in controller.clipped_bodies
+        assert first.GetMapper().GetInput().GetNumberOfPoints() < pv.Sphere().n_points
+        menu.close()
+        QtTest.QTest.mouseClick(plotter, QtCore.Qt.MouseButton.RightButton, pos=pos)
+        QtTest.QTest.qWait(50)
+        clipping = event_filter.menu.findChild(QtWidgets.QMenu, "sphinxsim-particle-clipping")
+        configure_action = next(
+            item for item in clipping.actions()
+            if item.objectName() == "sphinxsim-particle-clip-configure"
+        )
+        preset_values = []
+        dialog_styles = []
+
+        def choose_axis_presets():
+            dialog = app.activeModalWidget()
+            if dialog is None:
+                return
+            dialog_styles.append(dialog.styleSheet())
+            for axis in "xyz":
+                button = dialog.findChild(
+                    QtWidgets.QPushButton, f"sphinxsim-clip-normal-preset-{axis}"
+                )
+                normal_fields = [
+                    dialog.findChild(
+                        QtWidgets.QDoubleSpinBox, f"sphinxsim-clip-normal-{component}"
+                    )
+                    for component in "xyz"
+                ]
+                if button is None or any(field is None for field in normal_fields):
+                    preset_values.append(None)
+                    continue
+                button.click()
+                preset_values.append(tuple(field.value() for field in normal_fields))
+            dialog.accept()
+
+        QtCore.QTimer.singleShot(0, choose_axis_presets)
+        configure_action.trigger()
+        assert preset_values == [
+            (1.0, 0.0, 0.0),
+            (0.0, 1.0, 0.0),
+            (0.0, 0.0, 1.0),
+        ]
+        assert "background: #202329" in dialog_styles[0]
+        assert controller.clip_normals["GranularBody"] == (0.0, 0.0, 1.0)
+        legend = controller.legend
+        initial_colour = legend.GetEntryColor(0)
+        text = [legend.GetEntryString(i) for i in range(2)]
+        QtTest.QTest.mouseClick(plotter, QtCore.Qt.MouseButton.RightButton, pos=pos)
+        QtTest.QTest.qWait(50)
+        menu = event_filter.menu
+        action = menu.actions()[0]
+        action.trigger()
+        assert not first.GetVisibility()
+        assert second.GetVisibility()
+        assert controller.legend is legend
+        assert [legend.GetEntryString(i) for i in range(2)] == text
+        assert legend.GetEntryColor(0) == pytest.approx(tuple(c * 0.75 for c in initial_colour))
+        menu.close()
+        QtTest.QTest.mouseClick(plotter, QtCore.Qt.MouseButton.RightButton, pos=pos)
+        QtTest.QTest.qWait(50)
+        action = event_filter.menu.actions()[0]
+        assert not action.isChecked()
+        action.trigger()
+        assert first.GetVisibility()
+        assert legend.GetEntryColor(0) == pytest.approx(initial_colour)
+        event_filter.menu.close()
+        QtTest.QTest.mouseClick(plotter, QtCore.Qt.MouseButton.RightButton, pos=pos)
+        QtTest.QTest.qWait(50)
+        transparency = event_filter.menu.findChild(QtWidgets.QMenu, "sphinxsim-particle-transparency")
+        options = {action.text(): action for action in transparency.actions()}
+        assert options["5% transparent"].isChecked()
+        options["Opaque (0%)"].trigger()
+        assert first.GetProperty().GetOpacity() == pytest.approx(1.0)
+        assert second.GetProperty().GetOpacity() == pytest.approx(0.95)
+        event_filter.menu.close()
+        QtTest.QTest.mouseClick(plotter, QtCore.Qt.MouseButton.RightButton, pos=pos)
+        QtTest.QTest.qWait(50)
+        transparency = event_filter.menu.findChild(QtWidgets.QMenu, "sphinxsim-particle-transparency")
+        options = {action.text(): action for action in transparency.actions()}
+        assert options["Opaque (0%)"].isChecked()
+        options["5% transparent"].trigger()
+        assert first.GetProperty().GetOpacity() == pytest.approx(0.95)
+        options["Opaque (0%)"].trigger()
+        event_filter.menu.close()
+        mesh = pv.Sphere()
+        mesh.point_data["Pressure"] = np.linspace(-2.0, 4.0, mesh.n_points)
+        mesh.field_data["ScalingReference_Pressure"] = [3.0]
+        replacement = plotter.add_mesh(mesh, name="particle-preview-GranularBody", color="red")
+        controller.add_actor("GranularBody", replacement, mesh, initialized=True)
+        QtTest.QTest.mouseClick(plotter, QtCore.Qt.MouseButton.RightButton, pos=pos)
+        QtTest.QTest.qWait(50)
+        submenu = event_filter.menu.findChild(QtWidgets.QMenu, "sphinxsim-particle-colouring")
+        assert submenu is not None
+        actions = {action.text(): action for action in submenu.actions()}
+        assert actions["Body color"].isChecked()
+        actions["Pressure"].trigger()
+        assert controller.colouring["GranularBody"] == "Pressure"
+        assert replacement.GetMapper().GetScalarRange() == pytest.approx((-3, 3))
+        assert controller.scalar_bars["GranularBody"].GetTitle() == "GranularBody: Pressure"
+        event_filter.menu.close()
+        bar = controller.scalar_bars["GranularBody"]
+        left, bottom = bar.GetPositionCoordinate().GetComputedDoubleDisplayValue(renderer)
+        right, top = bar.GetPosition2Coordinate().GetComputedDoubleDisplayValue(renderer)
+        bar_x, bar_y = (left + right) / 2, (bottom + top) / 2
+        assert controller.scalar_bar_at(bar_x, bar_y) == "GranularBody"
+        bar_pos = QtCore.QPoint(round(bar_x * plotter.width() / width),
+                               round((height - bar_y) * plotter.height() / height))
+        old_menu = event_filter.menu
+        QtTest.QTest.mousePress(plotter, QtCore.Qt.MouseButton.RightButton, pos=bar_pos)
+        drag_end = bar_pos + QtCore.QPoint(30, 30)
+        QtTest.QTest.mouseMove(plotter, drag_end)
+        QtTest.QTest.mouseRelease(plotter, QtCore.Qt.MouseButton.RightButton, pos=drag_end)
+        QtTest.QTest.qWait(20)
+        assert event_filter.menu is old_menu
+        QtTest.QTest.mouseClick(plotter, QtCore.Qt.MouseButton.RightButton, pos=bar_pos)
+        QtTest.QTest.qWait(50)
+        menu = event_filter.menu
+        assert menu.objectName() == "sphinxsim-particle-colour-bar-menu"
+        presets = menu.findChild(QtWidgets.QMenu, "sphinxsim-particle-colour-presets")
+        palettes = {action.text(): action for action in presets.actions()}
+        assert presets.title() == "Color preset"
+        assert palettes["Blue to red"].isChecked()
+        palettes["Viridis"].trigger()
+        assert controller.palettes["GranularBody"] == "Viridis"
+        assert replacement.GetMapper().GetLookupTable().GetColor(-3) == pytest.approx(
+            (0.267, 0.005, 0.329)
+        )
+        rescale = menu.findChild(QtWidgets.QMenu, "sphinxsim-particle-rescale")
+        rescale_actions = {action.text(): action for action in rescale.actions()}
+        assert rescale_actions["Current range"].isCheckable()
+        assert rescale_actions["Prescribed range..."].isCheckable()
+        rescale_actions["Current range"].trigger()
+        assert controller.rescale_ranges[("GranularBody", "Pressure")] == pytest.approx((-2, 4))
+        assert replacement.GetMapper().GetScalarRange() == pytest.approx((-2, 4))
+        menu.close()
+        QtTest.QTest.mouseClick(plotter, QtCore.Qt.MouseButton.RightButton, pos=bar_pos)
+        QtTest.QTest.qWait(50)
+        presets = event_filter.menu.findChild(
+            QtWidgets.QMenu, "sphinxsim-particle-colour-presets"
+        )
+        palettes = {action.text(): action for action in presets.actions()}
+        assert palettes["Viridis"].isChecked()
+        palettes["Grayscale"].trigger()
+        assert replacement.GetMapper().GetLookupTable().GetColor(-2) == pytest.approx((0, 0, 0))
+        palettes["Viridis"].trigger()
+        rescale = event_filter.menu.findChild(QtWidgets.QMenu, "sphinxsim-particle-rescale")
+        rescale_actions = {action.text(): action for action in rescale.actions()}
+        assert rescale_actions["Current range"].isChecked()
+
+        def accept_prescribed_range():
+            dialog = QtWidgets.QApplication.activeModalWidget()
+            dialog.findChild(
+                QtWidgets.QDoubleSpinBox, "sphinxsim-particle-range-minimum"
+            ).setValue(-1.25)
+            dialog.findChild(
+                QtWidgets.QDoubleSpinBox, "sphinxsim-particle-range-maximum"
+            ).setValue(2.5)
+            buttons = dialog.findChild(QtWidgets.QDialogButtonBox)
+            buttons.button(QtWidgets.QDialogButtonBox.StandardButton.Ok).click()
+
+        QtCore.QTimer.singleShot(0, accept_prescribed_range)
+        rescale_actions["Prescribed range..."].trigger()
+        assert controller.rescale_ranges[("GranularBody", "Pressure")] == pytest.approx(
+            (-1.25, 2.5)
+        )
+        event_filter.menu.close()
+        QtTest.QTest.mouseClick(plotter, QtCore.Qt.MouseButton.RightButton, pos=pos)
+        QtTest.QTest.qWait(50)
+        representation = event_filter.menu.findChild(QtWidgets.QMenu, "sphinxsim-particle-representation")
+        choices = {action.text(): action for action in representation.actions()}
+        assert choices["Points"].isChecked()
+        choices["Sphere splats"].trigger()
+        assert controller.sphere_splats == {"GranularBody"}
+        assert replacement.GetMapper().GetClassName() == "vtkOpenGLPointGaussianMapper"
+        assert replacement.GetMapper().GetScalarRange() == pytest.approx((-1.25, 2.5))
+        assert replacement.GetMapper().GetLookupTable().GetColor(-3) == pytest.approx(
+            (0.267, 0.005, 0.329)
+        )
+        event_filter.menu.close()
+        QtTest.QTest.mouseClick(plotter, QtCore.Qt.MouseButton.RightButton, pos=pos)
+        QtTest.QTest.qWait(50)
+        representation = event_filter.menu.findChild(QtWidgets.QMenu, "sphinxsim-particle-representation")
+        choices = {action.text(): action for action in representation.actions()}
+        assert choices["Sphere splats"].isChecked()
+        choices["Points"].trigger()
+        assert not controller.sphere_splats
+        assert replacement.GetMapper().GetClassName() != "vtkOpenGLPointGaussianMapper"
+        assert replacement.GetMapper().GetScalarRange() == pytest.approx((-1.25, 2.5))
+        event_filter.menu.close()
+        QtTest.QTest.mouseClick(plotter, QtCore.Qt.MouseButton.RightButton, pos=pos)
+        QtTest.QTest.qWait(50)
+        representation = event_filter.menu.findChild(QtWidgets.QMenu, "sphinxsim-particle-representation")
+        next(action for action in representation.actions() if action.text() == "Sphere splats").trigger()
+        event_filter.menu.close()
+        controller.set_visible("GranularBody", False)
+
+        replacement = plotter.add_mesh(mesh, name="particle-preview-GranularBody", color="red")
+        controller.add_actor("GranularBody", replacement, mesh, initialized=True)
+        assert not replacement.GetVisibility()
+        assert replacement.GetMapper().GetClassName() == "vtkOpenGLPointGaussianMapper"
+        assert replacement.GetMapper().GetScalarVisibility()
+        assert replacement.GetProperty().GetOpacity() == pytest.approx(1.0)
+        assert not controller.scalar_bars["GranularBody"].GetVisibility()
+        controller.set_scene("first-run", config)
+        controller.add_actor("GranularBody", replacement, mesh, initialized=True)
+        assert not replacement.GetVisibility()
+        assert replacement.GetMapper().GetScalarVisibility()
+        controller.set_visible("GranularBody", True)
+        assert replacement.GetVisibility()
+        controller.set_visible("GranularBody", False)
+        assert controller.scalar_bar_at(bar_x, bar_y) is None
+        controller.set_scene("second-run", config)
+        controller.add_actor("GranularBody", replacement)
+        assert replacement.GetVisibility()
+        assert replacement.GetMapper().GetClassName() != "vtkOpenGLPointGaussianMapper"
+        assert not controller.colouring
+        assert not controller.palettes
+        assert not controller.sphere_splats
+        assert replacement.GetProperty().GetOpacity() == pytest.approx(0.95)
+        assert not controller.opaque_bodies
+    finally:
+        if event_filter.menu is not None:
+            event_filter.menu.close()
+        plotter.close()
+        app.processEvents()
+
+
+@pytest.mark.parametrize("window_size", [(800, 600), (1400, 800)])
+def test_time_and_first_colour_legend_are_horizontally_aligned(window_size):
+    np = pytest.importorskip("numpy")
+    pv = pytest.importorskip("pyvista")
+    from sphinxsim.visualization.particle_time import ParticleTimeDisplay
+
+    config = SimulationConfig.model_validate_json(CASE.read_text(encoding="utf-8"))
+    plotter = pv.Plotter(off_screen=True, window_size=window_size)
+    controller = ParticleVisibility(plotter)
+    controller.set_scene("run", config)
+    time_display = ParticleTimeDisplay(plotter)
+    mesh = pv.PolyData(np.array([[0, 0, 0], [1, 0, 0]], dtype=float))
+    mesh.point_data["Pressure"] = [0.0, 1.0]
+    mesh.field_data["TimeValue"] = [0.125]
+    try:
+        for body in ("GranularBody", "WallBoundary"):
+            actor = plotter.add_mesh(mesh.copy(), name=f"particle-preview-{body}", color="red")
+            controller.add_actor(body, actor, actor.mapper.dataset, initialized=True)
+            controller.set_colour(body, "Pressure")
+            time_display.update(body, mesh)
+        plotter.show(auto_close=False, interactive_update=True)
+        renderer = plotter.renderers[0]
+        for body, scalar_bar in controller.scalar_bars.items():
+            left, bottom = scalar_bar.GetPositionCoordinate().GetComputedDoubleDisplayValue(renderer)
+            right, top = scalar_bar.GetPosition2Coordinate().GetComputedDoubleDisplayValue(renderer)
+            assert controller.scalar_bar_at((left + right) / 2, (bottom + top) / 2) == body
+        text = renderer.actors["particle-frame-time"]
+        x, y = text.GetActualPositionCoordinate().GetComputedDoubleDisplayValue(renderer)
+        bar = controller.scalar_bars["GranularBody"]
+        left, bottom = bar.GetPositionCoordinate().GetComputedDoubleDisplayValue(renderer)
+        _, top = bar.GetPosition2Coordinate().GetComputedDoubleDisplayValue(renderer)
+        bounds = [0.0] * 4
+        text.GetBoundingBox(renderer, bounds)
+        assert y == pytest.approx((bottom + top) / 2, abs=1)
+        assert x + bounds[1] < left
+        assert controller.scalar_bars["WallBoundary"].GetPosition()[1] > bar.GetPosition()[1]
+        controller.set_visible("GranularBody", False)
+        bar = controller.scalar_bars["WallBoundary"]
+        bottom = bar.GetPositionCoordinate().GetComputedDoubleDisplayValue(renderer)[1]
+        top = bar.GetPosition2Coordinate().GetComputedDoubleDisplayValue(renderer)[1]
+        assert y == pytest.approx((bottom + top) / 2, abs=1)
+    finally:
+        plotter.close()
+
+
+def test_particle_colour_ranges_and_missing_fields(caplog):
+    np = pytest.importorskip("numpy")
+    pv = pytest.importorskip("pyvista")
+    config = SimulationConfig.model_validate_json(CASE.read_text(encoding="utf-8"))
+    plotter = pv.Plotter(off_screen=True)
+    controller = ParticleVisibility(plotter)
+    controller.set_scene("run", config)
+    mesh = pv.PolyData(np.array([[0, 0, 0], [1, 0, 0], [2, 0, 0]], dtype=float))
+    mesh.point_data["Pressure"] = [-4.0, 0.0, 9.0]
+    mesh.point_data["Velocity"] = [[3.0, 4.0, 0.0], [0, 0, 0], [6, 8, 0]]
+    mesh.point_data["OriginalID"] = [0, 1, 2]
+    mesh.point_data["Matrix"] = np.zeros((3, 9))
+    mesh.field_data["ScalingReference_Pressure"] = [2.0]
+    mesh.field_data["ScalingReference_Velocity"] = [8.0]
+    try:
+        actor = plotter.add_mesh(mesh, color="red", name="particle-preview-GranularBody")
+        controller.add_actor("GranularBody", actor, mesh, initialized=False)
+        assert not controller.colourable_fields("GranularBody")
+        controller.add_actor("GranularBody", actor, mesh, initialized=True)
+        assert controller.colourable_fields("GranularBody") == {
+            "OriginalID": False, "Pressure": False, "Velocity": True,
+        }
+        controller.set_colour("GranularBody", "Pressure")
+        assert actor.GetMapper().GetScalarRange() == pytest.approx((-2, 2))
+        assert plotter.renderer.GetViewProps().IsItemPresent(controller.scalar_bars["GranularBody"])
+        lut = actor.GetMapper().GetLookupTable()
+        assert lut.GetColor(-4) == pytest.approx(lut.GetColor(-2))
+        assert lut.GetColor(9) == pytest.approx(lut.GetColor(2))
+        controller.set_colour("GranularBody", "Velocity")
+        assert actor.GetMapper().GetScalarRange() == pytest.approx((0, 8))
+        assert mesh.point_data["_sphinxsim_colour_Velocity"] == pytest.approx([5, 0, 10])
+        assert "Velocity magnitude" in controller.scalar_bars["GranularBody"].GetTitle()
+        controller.set_colour("GranularBody", "OriginalID")
+        assert actor.GetMapper().GetScalarRange() == pytest.approx((0, 2))
+
+        later = pv.PolyData(np.array([[0, 0, 0], [1, 0, 0]], dtype=float))
+        later.point_data["Pressure"] = [0.0, 1.0]
+        replacement = plotter.add_mesh(later, color="red", name="particle-preview-GranularBody")
+        controller.add_actor("GranularBody", replacement, later, initialized=True)
+        assert not replacement.GetMapper().GetScalarVisibility()
+        assert "unavailable" in caplog.text
+        assert controller.colouring["GranularBody"] == "OriginalID"
+        assert "GranularBody" not in controller.scalar_bars
+        later.point_data["OriginalID"] = [5, 6]
+        replacement = plotter.add_mesh(later, color="red", name="particle-preview-GranularBody")
+        controller.add_actor("GranularBody", replacement, later, initialized=True)
+        assert replacement.GetMapper().GetScalarRange() == pytest.approx((5, 6))
+        controller.set_colour("GranularBody", "Pressure")
+        assert replacement.GetMapper().GetScalarRange() == pytest.approx((0, 1))
+        later.field_data["ScalingReference_Pressure"] = [0.0]
+        controller.set_colour("GranularBody", "Pressure")
+        assert replacement.GetMapper().GetScalarRange() == pytest.approx((0, 1))
+        assert "Invalid scaling reference" in caplog.text
+        later.point_data["Pressure"] = [4.0, 4.0]
+        controller.set_colour("GranularBody", "Pressure")
+        low, high = replacement.GetMapper().GetScalarRange()
+        assert low < 4 < high
+        later.point_data["Pressure"] = [np.nan, np.nan]
+        controller.set_colour("GranularBody", "Pressure")
+        assert not replacement.GetMapper().GetScalarVisibility()
+        assert "no finite values" in caplog.text
+        controller.set_colour("GranularBody", None)
+        assert not replacement.GetMapper().GetScalarVisibility()
+        assert not controller.scalar_bars
+        controller.set_scene("another-run", config)
+        assert not controller.colouring
+    finally:
+        plotter.close()
+
+
+def test_particle_colouring_survives_live_and_replay_frame_updates(tmp_path):
+    np = pytest.importorskip("numpy")
+    pv = pytest.importorskip("pyvista")
+    from sphinxsim.results import ResultCatalog
+    from sphinxsim.visualization.live_particles import refresh_particle_actors
+    from sphinxsim.visualization.preview_runtime import _ShellPreviewRuntime
+
+    config = SimulationConfig.model_validate_json(CASE.read_text(encoding="utf-8"))
+    plotter = pv.Plotter(off_screen=True)
+    controller = ParticleVisibility(plotter)
+    controller.set_scene("run", config)
+    mesh = pv.PolyData(np.array([[0, 0, 0], [1, 0, 0]], dtype=float))
+    mesh.point_data["Pressure"] = [0.1, 0.2]
+    mesh.field_data["ScalingReference_Pressure"] = [2.0]
+    mesh.field_data["TimeValue"] = [0.0]
+    generation = tmp_path / "GranularBody_ite_0000.vtp"
+    initial = tmp_path / "GranularBody_0000.vtp"
+    later = tmp_path / "GranularBody_0001.vtp"
+    mesh.save(generation, binary=False)
+    colours = {"GranularBody": "red"}
+    versions = {}
+    catalog = ResultCatalog()
+    try:
+        refresh_particle_actors(plotter, tmp_path, colours, versions, catalog, controller)
+        assert not controller.colourable_fields("GranularBody")
+        mesh.save(initial, binary=False)
+        refresh_particle_actors(plotter, tmp_path, colours, versions, catalog, controller)
+        assert "Pressure" in controller.colourable_fields("GranularBody")
+        controller.set_colour("GranularBody", "Pressure")
+        mesh.point_data["Pressure"] = [5.0, 6.0]
+        mesh.field_data["TimeValue"] = [0.1]
+        mesh.save(later, binary=False)
+        refresh_particle_actors(plotter, tmp_path, colours, versions, catalog, controller)
+        actor = controller.actors["GranularBody"]
+        assert actor.GetMapper().GetScalarRange() == pytest.approx((-2, 2))
+        assert controller.meshes["GranularBody"].point_data["Pressure"] == pytest.approx([5, 6])
+
+        runtime = _ShellPreviewRuntime()
+        runtime.plotter = plotter
+        runtime._particle_visibility = controller
+        runtime._live_output_dir = tmp_path
+        runtime._live_particle_colours = colours
+        runtime._live_replay_mode = True
+        runtime._live_playback_queue = [(0, {"GranularBody": initial}), (1, {"GranularBody": later})]
+        runtime._refresh_live_particles()
+        assert controller.actors["GranularBody"].GetMapper().GetScalarRange() == pytest.approx((-2, 2))
+        assert controller.meshes["GranularBody"].point_data["Pressure"] == pytest.approx([0.1, 0.2])
+        assert plotter.renderer.actors["particle-frame-time"].GetInput() == "Time: 0 s"
+        runtime._refresh_live_particles()
+        assert controller.actors["GranularBody"].GetMapper().GetScalarRange() == pytest.approx((-2, 2))
+        assert controller.meshes["GranularBody"].point_data["Pressure"] == pytest.approx([5, 6])
+        assert plotter.renderer.actors["particle-frame-time"].GetInput() == "Time: 0.1 s"
+    finally:
+        plotter.close()
+
+
+def test_native_initialized_particle_colouring_persists_into_replay(tmp_path, monkeypatch):
+    pv = pytest.importorskip("pyvista")
+    from sphinxsim.bindings.loader import load_sphinxsys_core_nd
+    from sphinxsim.results import ResultCatalog
+    from sphinxsim.visualization.preview_runtime import _ShellPreviewRuntime
+
+    try:
+        core = load_sphinxsys_core_nd(2)
+    except ImportError as exc:
+        pytest.skip(f"Native 2D binding unavailable: {exc}")
+    source = CASE.parent / "dambreak.json"
+    data = json.loads(source.read_text())
+    data["geometries"]["global_resolution"]["particle_spacing"] = 0.1
+    data["particle_generation"]["relaxation_parameters"]["total_iterations"] = 1
+    data["solver_parameters"].update(end_time=0.05, output_interval=0.01)
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps(data))
+    monkeypatch.chdir(tmp_path)
+    output = tmp_path / "run"
+    output.mkdir()
+    simulation = core.SPHSimulation(str(path))
+    simulation.resetOutputRoot(str(output), True)
+    simulation.buildGeometries()
+    simulation.generateParticles()
+    config = SimulationConfig.model_validate(data)
+    plotter = pv.Plotter(off_screen=True)
+    controller = ParticleVisibility(plotter)
+    controller.set_scene("run", config)
+    runtime = _ShellPreviewRuntime()
+    runtime.plotter = plotter
+    runtime._particle_visibility = controller
+    runtime._pending_simulation = simulation
+    runtime._live_output_dir = output / "output"
+    runtime._live_particle_body_names = {"WaterBody", "WallBoundary"}
+    runtime._live_particle_colours = {"WaterBody": "blue", "WallBoundary": "grey"}
+    try:
+        assert runtime.initialize_simulation() == 0
+        assert plotter.renderer.actors["particle-frame-time"].GetInput() == "Time: 0 s"
+        assert "Pressure" in controller.colourable_fields("WaterBody")
+        reference = controller.meshes["WaterBody"].field_data["ScalingReference_Pressure"][0]
+        controller.set_colour("WaterBody", "Pressure")
+        assert controller.actors["WaterBody"].GetMapper().GetScalarRange() == pytest.approx(
+            (-reference, reference)
+        )
+        assert runtime.continue_to_run() == 0
+        runtime._live_run_thread.join(timeout=60)
+        assert runtime._animation_run_completed
+        final = ResultCatalog().latest(runtime._live_output_dir, ["WaterBody"])["WaterBody"]
+        assert final.time > 0
+        runtime._live_replay_mode = True
+        runtime._live_playback_queue = [(final.time, {"WaterBody": final.path})]
+        runtime._refresh_live_particles()
+        assert plotter.renderer.actors["particle-frame-time"].GetInput() == (
+            f"Time: {final.time:.6g} s"
+        )
+        assert controller.colouring["WaterBody"] == "Pressure"
+        assert controller.actors["WaterBody"].GetMapper().GetScalarRange() == pytest.approx(
+            (-reference, reference)
+        )
+    finally:
+        plotter.close()

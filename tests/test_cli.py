@@ -3,6 +3,7 @@
 import json
 import importlib.util
 import importlib
+import sys
 from pathlib import Path
 from unittest.mock import patch
 
@@ -144,11 +145,14 @@ def _valid_3d_data() -> dict:
 
 
 class _FakeSimulation:
+    last_output_dir = None
+
     def __init__(self, config_path):
         self.config_path = config_path
 
     def resetOutputRoot(self, output_dir):
         self.output_dir = output_dir
+        type(self).last_output_dir = output_dir
 
     def buildGeometries(self):
         pass
@@ -215,6 +219,18 @@ class TestSpatialDimension:
 
 
 class TestJsonEditorListItems:
+    def test_circle_primitive_variant_gets_editable_fields(self):
+        from sphinxsim.config.schemas import PrimitiveConfig
+        from sphinxsim.json_editor.editor import _schema_list_variants
+
+        assert "circle" in _schema_list_variants(("geometries", "primitives"))
+        item = _new_json_editor_list_item(("geometries", "primitives"), spatial_dim=2, variant="circle")
+        assert item == {
+            "name": "New primitive", "type": "circle",
+            "center": [0.0, 0.0], "radius": 1.0, "resolution": 32,
+        }
+        assert PrimitiveConfig.model_validate(item).type == "circle"
+
     def test_empty_shapes_list_gets_an_editable_shape(self):
         item = _new_json_editor_list_item(("geometries", "shapes"), spatial_dim=2)
 
@@ -511,6 +527,52 @@ class TestCLIRun:
 
         assert rc == 0
         load_native.assert_called_once_with(3)
+        assert list(build_temp_path.glob("sphinxsim_run_*.json")) == []
+
+    def test_run_write_failure_cleans_temp_config(
+        self, build_temp_path, monkeypatch, capsys
+    ):
+        import sphinxsim.cli as cli_mod
+
+        config_path = self._write_valid_3d(build_temp_path)
+        real_named_temporary_file = cli_mod.tempfile.NamedTemporaryFile
+        temporary_paths = []
+
+        class FailingTemporaryFile:
+            def __init__(self, *args, **kwargs):
+                self.handle = real_named_temporary_file(*args, **kwargs)
+                self.name = self.handle.name
+                temporary_paths.append(Path(self.name))
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_exc):
+                self.handle.close()
+
+            def write(self, _content):
+                raise OSError("write failed")
+
+        monkeypatch.setattr(
+            cli_mod.tempfile, "NamedTemporaryFile", FailingTemporaryFile
+        )
+        with patch("sphinxsim.cli.load_sphinxsys_core_nd", return_value=_FakeNativeModule):
+            assert main(["run", str(config_path)]) == 1
+
+        assert len(temporary_paths) == 1
+        assert not temporary_paths[0].exists()
+        assert "write failed" in capsys.readouterr().err
+
+    def test_run_accepts_isolated_output_directory(self, build_temp_path, capsys):
+        p = self._write_valid_3d(build_temp_path)
+        output_dir = build_temp_path / "isolated_run"
+        with patch("sphinxsim.cli.load_sphinxsys_core_nd", return_value=_FakeNativeModule):
+            rc = main(["run", str(p), "--output-dir", str(output_dir)])
+
+        assert rc == 0
+        assert Path(_FakeSimulation.last_output_dir) == output_dir.resolve()
+        assert output_dir.exists()
+        assert str(output_dir.resolve()) in capsys.readouterr().out
 
 
 class TestCLIUpdate:
@@ -791,3 +853,145 @@ class TestShellCompletion:
             "configs/",
         ]
         assert _shell_completion_matches("update ", "con") == []
+
+    def test_completes_nested_path_arguments(self, tmp_path, monkeypatch):
+        nested_dir = tmp_path / "configs" / "nested"
+        nested_dir.mkdir(parents=True)
+        (nested_dir / "config.json").touch()
+        monkeypatch.chdir(tmp_path)
+
+        assert _shell_completion_matches("load ", "configs/ne") == [
+            "configs/nested/"
+        ]
+        assert _shell_completion_matches("load ", "configs/nested/con") == [
+            "configs/nested/config.json"
+        ]
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="GNU readline integration")
+    def test_readline_completes_nested_paths(self, tmp_path, monkeypatch):
+        from sphinxsim import cli as cli_mod
+
+        nested_dir = tmp_path / "configs" / "nested"
+        nested_dir.mkdir(parents=True)
+        (nested_dir / "config.json").touch()
+        monkeypatch.chdir(tmp_path)
+        readline = cli_mod.readline
+        assert readline is not None
+        old_completer = readline.get_completer()
+        old_delimiters = readline.get_completer_delims()
+        try:
+            cli_mod._configure_shell_readline()
+            assert "/" not in readline.get_completer_delims()
+            monkeypatch.setattr(readline, "get_line_buffer", lambda: "load configs/ne")
+            monkeypatch.setattr(readline, "get_begidx", lambda: len("load "))
+
+            assert cli_mod._shell_readline_completer("configs/ne", 0) == (
+                "configs/nested/"
+            )
+        finally:
+            readline.set_completer(old_completer)
+            readline.set_completer_delims(old_delimiters)
+
+    def test_completes_home_relative_path(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("USERPROFILE" if sys.platform == "win32" else "HOME", str(tmp_path))
+        (tmp_path / "config.json").touch()
+        assert _shell_completion_matches("load ", "~/con") == [
+            "~/config.json"
+        ]
+
+    @pytest.mark.skipif(sys.platform != "win32", reason="Windows path separators")
+    def test_completes_windows_absolute_and_backslash_paths(self, tmp_path, monkeypatch):
+        nested_dir = tmp_path / "configs" / "nested"
+        nested_dir.mkdir(parents=True)
+        (nested_dir / "config.json").touch()
+        monkeypatch.chdir(tmp_path)
+
+        assert _shell_completion_matches("load ", "configs\\ne") == [
+            "configs\\nested/"
+        ]
+        assert _shell_completion_matches("load ", "configs\\nested\\con") == [
+            "configs\\nested\\config.json"
+        ]
+        forward_path = nested_dir.as_posix()
+        assert _shell_completion_matches("load ", f"{forward_path}/con") == [
+            f"{forward_path}/config.json"
+        ]
+
+    @pytest.mark.skipif(sys.platform != "win32", reason="Windows readline integration")
+    def test_windows_readline_completes_commands_and_paths(self, tmp_path, monkeypatch):
+        from sphinxsim import cli as cli_mod
+
+        directory = tmp_path / "folder with spaces"
+        directory.mkdir()
+        config = directory / "config file.json"
+        config.touch()
+        plain_config = tmp_path / "plain.json"
+        plain_config.touch()
+        monkeypatch.chdir(tmp_path)
+        readline = cli_mod.readline
+        assert readline is not None
+        mode = readline.rl.mode
+        old_completer = readline.get_completer()
+        old_delimiters = readline.get_completer_delims()
+        old_line = mode.l_buffer.get_line_text()
+        old_point = mode.l_buffer.point
+        try:
+            cli_mod._configure_shell_readline()
+            for typed, expected in [
+                ("val", "validate"),
+                ("/pre", "/preview"),
+                ("load folder", 'load "folder with spaces/'),
+                ('load "folder with spaces/con', 'load "folder with spaces/config file.json"'),
+                ('load "folder with spaces\\con', 'load "folder with spaces\\config file.json"'),
+                (f'load "{str(config)[:-5]}', f'load "{config}"'),
+                (f"load {str(plain_config)[:-5]}", f"load {plain_config}"),
+                ('/generate water "folder with spaces\\con', '/generate water "folder with spaces\\config file.json"'),
+                ('preview --screenshot "folder with spaces\\con', 'preview --screenshot "folder with spaces\\config file.json"'),
+            ]:
+                mode.l_buffer.set_line(typed)
+                matches = mode._get_completions()
+                assert matches == [expected]
+                assert typed[:mode.begidx] + matches[0] + typed[mode.endidx:] == expected
+                with patch.object(mode, "finalize"):
+                    mode.complete(None)
+                assert mode.l_buffer.get_line_text() == expected
+
+            (tmp_path / "folder-simple").mkdir()
+            mode.l_buffer.set_line("load fol")
+            matches = mode._get_completions()
+            assert matches == ['load "folder with spaces/', 'load "folder-simple/']
+            with patch.object(mode, "finalize"), patch.object(mode, "_display_completions"):
+                mode.complete(None)
+            assert mode.l_buffer.get_line_text() == 'load "folder'
+        finally:
+            readline.set_completer(old_completer)
+            readline.set_completer_delims(old_delimiters)
+            mode.l_buffer.set_line(old_line, old_point)
+
+    @pytest.mark.skipif(sys.platform != "win32", reason="Windows path parsing")
+    @pytest.mark.parametrize("command", ["load", "/load"])
+    @pytest.mark.parametrize("filename", ["config file.json", "config.json"])
+    def test_windows_shell_loads_backslash_path(self, tmp_path, command, filename, capsys):
+        config = tmp_path / filename
+        config.write_text(json.dumps(_valid_data()))
+        path = f'"{config}"' if " " in str(config) else str(config)
+        with patch("builtins.input", side_effect=[f"{command} {path}", "exit"]):
+            assert main(["shell"]) == 0
+        assert f"Loaded config: {config}" in capsys.readouterr().out
+
+    @pytest.mark.skipif(sys.platform != "win32", reason="Windows path parsing")
+    def test_windows_shell_preserves_backslashes(self):
+        from sphinxsim import cli as cli_mod
+
+        path = r"C:\Users\me\config.json"
+        assert cli_mod._split_shell_command(f"load {path}") == ["load", path]
+        assert cli_mod._parse_shell_ai_cli_style(f"/generate water {path}") == [
+            "generate", "water", path
+        ]
+
+    def test_missing_readline_reports_unavailable(self, capsys, monkeypatch):
+        from sphinxsim import cli as cli_mod
+
+        monkeypatch.setattr(cli_mod, "readline", None)
+        cli_mod._configure_shell_readline()
+        assert "completion and history are unavailable" in capsys.readouterr().err

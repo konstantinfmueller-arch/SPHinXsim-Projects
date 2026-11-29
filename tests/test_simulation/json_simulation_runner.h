@@ -1,6 +1,7 @@
 #ifndef JSON_SIMULATION_RUNNER_H
 #define JSON_SIMULATION_RUNNER_H
 
+#include "io_environment.h"
 #include "sph_simulation.h"
 
 #include <filesystem>
@@ -8,6 +9,7 @@
 #include <gtest/gtest.h>
 #include <iomanip>
 #include <iostream>
+#include <nlohmann/json.hpp>
 #include <random>
 #include <sstream>
 #include <stdexcept>
@@ -64,7 +66,7 @@ inline void runSimulation(const fs::path &config, const fs::path &input_dir,
     SPH::SPHSimulation sim(config);
     SPH::IO::getEnvironment().resetInputFolder(input_dir.string(), true);
     if (reset_output)
-        sim.resetOutputRoot(output_root, true);
+        sim.resetOutputRoot(output_root);
     sim.buildGeometries();
     sim.generateParticles();
     sim.buildSimulation();

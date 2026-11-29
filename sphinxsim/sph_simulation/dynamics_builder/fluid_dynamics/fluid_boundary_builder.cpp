@@ -1,17 +1,136 @@
 #include "fluid_dynamics_builder.hpp"
 
+#include "base_body_part.hpp"
+#include "bidirectional_boundary_ck.hpp"
+#include "complex_geometry.h"
+#include "diffusion_reaction.h"
+#include "emitter_boundary_ck.hpp"
+#include "fluid_boundary_state.hpp"
+#include "fluid_mixture_state.h"
+#include "free_stream_boundary.hpp"
+#include "general_assignment.hpp"
+#include "general_constraint_ck.hpp"
+#include "general_reduce_ck.hpp"
+#include "kernel_correction_ck.hpp"
 #include "material_builder.h"
 #include "near_wall_boundary_ck.hpp"
 #include "sph_simulation.h"
+#include "weakly_compressible_fluid.hpp"
 
-#ifdef SPHINXSIM_PROJECT
-#include "sphinxsim_project.h"
-#endif
+#include <iostream>
+#include <nlohmann/json.hpp>
 
 namespace SPH
 {
 //=================================================================================================//
 using namespace fluid_dynamics;
+//=================================================================================================//
+template <class DynamicsIdentifier>
+void FluidDynamicsBuilder::assignWeaklyCompressibleMultiSpecies(
+    ParticleDynamicsGroup &particle_dynamics_group, DynamicsIdentifier &identifier,
+    WeaklyCompressibleMultiSpecies &mixture, ScalingConfig &scaling_config,
+    MainMethods &main_methods, const json &config)
+{
+    if (config.contains("mass_fractions"))
+    {
+        StdVec<Real> mass_fractions = MaterialBuilder::parseMixtureFractions(
+            scaling_config, config.at("mass_fractions"));
+        particle_dynamics_group.add(
+            &main_methods.template addStateDynamics<
+                VariableAssignment,
+                ConstantMixtureFraction<WeaklyCompressibleMultiSpecies>>(
+                identifier, mixture, mass_fractions));
+
+        particle_dynamics_group.add(
+            &main_methods.template addStateDynamics<
+                VariableAssignment,
+                UpdateReferenceDensity<WeaklyCompressibleMultiSpecies>>(
+                identifier, mixture));
+    }
+}
+//=================================================================================================//
+template <class DynamicsIdentifier>
+void FluidDynamicsBuilder::assignWeaklyCompressibleMultiPhase(
+    ParticleDynamicsGroup &particle_dynamics_group, DynamicsIdentifier &identifier,
+    WeaklyCompressibleMultiPhase &mixture, ScalingConfig &scaling_config,
+    MainMethods &main_methods, const json &config)
+{
+    if (config.contains("multi_species_phases"))
+    {
+        for (const auto &phase : config.at("multi_species_phases"))
+        {
+            std::string phase_name = phase.at("phase_name").get<std::string>();
+            auto &multi_species_phase = mixture.getMultiSpeciesPhaseByName(phase_name);
+            StdVec<Real> mass_fractions = MaterialBuilder::parseMixtureFractions(
+                scaling_config, phase.at("mass_fractions"));
+
+            particle_dynamics_group.add(
+                &main_methods.template addStateDynamics<
+                    VariableAssignment,
+                    ConstantMixtureFraction<WeaklyCompressibleMultiSpecies>>(
+                    identifier, multi_species_phase, mass_fractions));
+        }
+    }
+
+    if (config.contains("volume_fractions"))
+    {
+        StdVec<Real> volume_fractions = MaterialBuilder::parseMixtureFractions(
+            scaling_config, config.at("volume_fractions"));
+        particle_dynamics_group.add(
+            &main_methods.template addStateDynamics<
+                VariableAssignment,
+                ConstantMixtureFraction<WeaklyCompressibleMultiPhase>>(
+                identifier, mixture, volume_fractions));
+        particle_dynamics_group.add(
+            &main_methods.template addStateDynamics<
+                VariableAssignment,
+                UpdateReferenceDensity<WeaklyCompressibleMultiPhase>>(
+                identifier, mixture));
+    }
+}
+//=================================================================================================//
+template <class DynamicsIdentifier>
+void FluidDynamicsBuilder::assignSupplementaryConditions(
+    DynamicsIdentifier &identifier, ParticleDynamicsGroup &particle_dynamics_group,
+    EntityManager &config_manager, MainMethods &main_methods, const json &config)
+{
+    const std::string &body_name = identifier.getSPHBody().Name();
+    auto &scaling_config = config_manager.getEntity<ScalingConfig>("ScalingConfig");
+
+    if (config_manager.hasEntity<WeaklyCompressibleMultiPhase>(
+            body_name + "WeaklyCompressibleMultiPhase"))
+    {
+        auto &mixture = config_manager.getEntity<WeaklyCompressibleMultiPhase>(
+            body_name + "WeaklyCompressibleMultiPhase");
+        assignWeaklyCompressibleMultiPhase(
+            particle_dynamics_group, identifier,
+            mixture, scaling_config, main_methods, config);
+    }
+
+    if (config_manager.hasEntity<WeaklyCompressibleMultiSpecies>(
+            body_name + "WeaklyCompressibleMultiSpecies"))
+    {
+        auto &mixture = config_manager.getEntity<WeaklyCompressibleMultiSpecies>(
+            body_name + "WeaklyCompressibleMultiSpecies");
+        assignWeaklyCompressibleMultiSpecies(
+            particle_dynamics_group, identifier,
+            mixture, scaling_config, main_methods, config);
+    }
+
+    if (config_manager.hasEntity<IsotropicDiffusion>(
+            body_name + "ThermalDiffusion"))
+    {
+        if (config.contains("temperature"))
+        {
+            Real temperature = scaling_config.jsonToReal(
+                config.at("temperature"), "Temperature");
+            particle_dynamics_group.add(
+                &main_methods.template addStateDynamics<
+                    VariableAssignment, ConstantValue<Real>>(
+                    identifier, "Temperature", temperature));
+        }
+    }
+}
 //=================================================================================================//
 void FluidDynamicsBuilder::buildBoundaryConditionsIfPresent(
     SPHSimulation &sim, MainMethods &main_methods, const json &config)
@@ -78,33 +197,15 @@ void FluidDynamicsBuilder::addBoundaryCondition(
     { // must be oriented box for emitter
         auto &emitter = fluid_body.addBodyPart<OrientedBoxByParticle>(oriented_box);
         auto &inflow_condition = main_methods.addParticleDynamicsGroup();
-        if (config.contains("inflow_speed"))
-        {
-            inflow_condition.add(&main_methods.template addStateDynamics<
-                                  EmitterInflowConditionCK, ConstantInflowSpeed>(
-                emitter, scaling_config.jsonToReal(config.at("inflow_speed"), "Speed")));
-        }
-#ifdef SPHINXSIM_PROJECT
-        else
-        {
-            addExtraInflowSpeed(config_manager,main_methods, fluid_body,
-                emitter,inflow_condition,config);
-        }
-#endif
+        inflow_condition.add(&main_methods.template addStateDynamics<
+                              EmitterInflowConditionCK, ConstantInflowSpeed>(
+            emitter, scaling_config.jsonToReal(config.at("inflow_speed"), "Speed")));
+        auto &cancel_tvf = main_methods.template addStateDynamics<ConstantConstraintCK, Vecd>(
+            emitter, "KernelGradientIntegral", Vecd::Zero());
         auto &fix_constraint = main_methods.template addStateDynamics<
             FixConstraintCK>(emitter);
         auto &injection = main_methods.template addStateDynamics<
             EmitterInflowInjectionCK>(emitter);
-        auto &emitter_shift_pin = main_methods.template addStateDynamics<
-             ConstantConstraintCK, Vecd>(emitter, "Displacement", Vecd::Zero());
-
-        initialization_pipeline.insert_hook(
-            InitializationHookPoint::InitialAfterLinearCorrectionMatrix, [&]()
-            { emitter_shift_pin.exec(); });
-
-        simulation_pipeline.insert_hook(
-            SimulationHookPoint::AfterLinearCorrectionMatrix, [&]()
-            { emitter_shift_pin.exec(); });
 
         fluid_solver_config.emitter_on_ = true; // enable emitter
         if (config.contains("on_schedule"))
@@ -112,10 +213,7 @@ void FluidDynamicsBuilder::addBoundaryCondition(
             SimulationBuilder::parseScheduledEvents(
                 sim, config.at("on_schedule"), fluid_solver_config.emitter_on_);
         }
-#ifdef SPHINXSIM_PROJECT
-        addExtraEmitterFeatures(config_manager,main_methods,fluid_body,
-            fluid_solver_config,simulation_pipeline,config);
-#endif
+
         assignSupplementaryConditions(
             emitter, inflow_condition, config_manager, main_methods, config);
 
@@ -128,6 +226,14 @@ void FluidDynamicsBuilder::addBoundaryCondition(
             SimulationHookPoint::BoundaryCondition, [&]()
             { if(fluid_solver_config.emitter_on_)
                   inflow_condition.exec(); });
+
+        initialization_pipeline.insert_hook(
+            InitializationHookPoint::InitialAfterKernelGradientIntegral, [&]()
+            { cancel_tvf.exec(); });
+
+        simulation_pipeline.insert_hook(
+            SimulationHookPoint::AfterKernelGradientIntegral, [&]()
+            { cancel_tvf.exec(); });
 
         simulation_pipeline.insert_hook(
             SimulationHookPoint::PositionConstraint, [&]()

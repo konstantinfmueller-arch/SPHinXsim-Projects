@@ -25,6 +25,7 @@ MATERIAL_FIELDS = {
     "composite_solid": "density poisson_ratio youngs_modulus_active youngs_modulus_1 youngs_modulus_2 material_id_regions active_strain",
 }
 SHAPE_FIELDS = {
+    "default": "",
     "box": "primitive half_size transform", "bounding_box": "primitive lower_bound upper_bound",
     "expanded_box": "original expansion", "extrude_shape": "original thickness",
     "complex_shape": "sub_shapes operations", "multipolygon": "polygons",
@@ -41,11 +42,25 @@ def reject_inactive_fields(payload):
 
     for group in ("fluid_bodies", "continuum_bodies", "solid_bodies"):
         for index, body in enumerate(payload.get(group, [])):
+            if body.get("adaptation_ratios") is not None:
+                raise ValueError(
+                    f"{group}[{index}].adaptation_ratios is not consumed by the native builder; "
+                    "set particle_generation.bodies[].solid_body.refinement_to_global for solid refinement"
+                )
             item = body.get("material", {})
             kind = item.get("type")
             if kind not in MATERIAL_FIELDS:
                 raise ValueError(f"Material {kind} has no supported native material-builder branch")
             admit(item, {"type", "viscosity", "thermal_properties", *MATERIAL_FIELDS[kind].split()}, f"{group}[{index}].material")
+    generation = payload.get("particle_generation") or {}
+    if not isinstance(generation, dict):
+        raise ValueError("particle_generation must be an object")
+    for index, body in enumerate(generation.get("bodies", [])):
+        if body.get("adaptation_ratios") is not None:
+            raise ValueError(
+                f"particle_generation.bodies[{index}].adaptation_ratios is not consumed by the native builder; "
+                "set solid_body.refinement_to_global for solid refinement"
+            )
     geometries = payload.get("geometries", {})
     for index, shape in enumerate(geometries.get("shapes", [])):
         fields = {"name", "type", *SHAPE_FIELDS.get(shape.get("type"), "").split()}
@@ -82,6 +97,12 @@ def reject_inactive_fields(payload):
     for index, constraint in enumerate(payload.get("body_constraints", [])):
         if constraint.get("type") == "fixed":
             admit(constraint, {"body_name", "type", "region"}, f"body_constraints[{index}]")
+        elif constraint.get("type") == "kinematic_controlled":
+            admit(
+                constraint,
+                {"body_name", "type", "velocity", "lower_offset_bound", "upper_offset_bound"},
+                f"body_constraints[{index}]",
+            )
 
 
 @lru_cache(maxsize=1)
@@ -130,6 +151,8 @@ def catalog():
 def reject_unknown(value, schema, definitions, path="$", depth=0):
     if depth > 64:
         raise ValueError("Configuration nesting exceeds limit")
+    if schema is True or schema == {}:
+        return
     if "$ref" in schema:
         schema = definitions[schema["$ref"].split("/")[-1]]
     if value is None:
@@ -151,6 +174,9 @@ def reject_unknown(value, schema, definitions, path="$", depth=0):
             raise ValueError(f"Expected a scalar or list at {path}")
         props = schema.get("properties", {})
         additional = schema.get("additionalProperties", False)
+        # Model fields remain strict; explicitly declared dictionaries stay open.
+        if "properties" in schema and additional is True:
+            additional = False
         unknown = set(value) - set(props)
         if unknown and additional is not True and not isinstance(additional, dict):
             raise ValueError(f"Unknown fields at {path}: {sorted(unknown)}")
@@ -226,9 +252,11 @@ def check_config(payload):
                   "message": "Configuration accepted by native schema; physical combination has not been certified."})
     spacing = normalized["geometries"]["global_resolution"].get("particle_spacing")
     if spacing:
+        primitives = {primitive["name"]: primitive for primitive in normalized["geometries"]["primitives"]}
         for shape in normalized["geometries"]["shapes"]:
-            if shape.get("type") == "bounding_box" and "lower_bound" in shape:
-                lengths = [b-a for a, b in zip(shape["lower_bound"], shape["upper_bound"])]
+            if shape.get("type") == "bounding_box":
+                bounds = primitives[shape["primitive"]] if shape.get("primitive") else shape
+                lengths = [b-a for a, b in zip(bounds["lower_bound"], bounds["upper_bound"])]
                 if min(lengths) < 3 * spacing:
                     notes.append({"code": "thin_geometry", "severity": "warning", "body": shape["name"],
                                   "message": "A shape dimension spans fewer than three particle spacings; inspect particle coverage."})
@@ -247,7 +275,7 @@ UNITS = {
     "Pa*s": ("viscosity", 1), "rad": ("angle", 1), "deg": ("angle", math.pi / 180), "K": ("temperature", 1),
 }
 QUANTITIES = {
-    "particle_spacing": "length", "radius": "length", "half_height": "length", "half_size": "length",
+    "particle_spacing": "length", "radius": "length", "half_height": "length", "half_size": "length", "center": "length",
     "lower_bound": "length", "upper_bound": "length", "translation": "length", "expansion": "length",
     "end_time": "time", "output_interval": "time", "density": "density", "pressure": "pressure",
     "youngs_modulus": "pressure", "hardening_modulus": "pressure", "yield_stress": "pressure", "cohesion": "pressure",

@@ -1,5 +1,6 @@
 #include "sph_solver.h"
 
+#include "particle_method_container.h"
 #include "sph_system.h"
 
 namespace SPH
@@ -32,7 +33,7 @@ bool EventScheduler::Event::operator<(const Event &other) const
 }
 //=================================================================================================//
 TimeStepper::TimeStepper(SPHSystem &sph_system)
-    : global_dt_(0.0), sv_physical_time_(&sph_system.svPhysicalTime()) {}
+    : IteravtiveStepper(), global_dt_(0.0), sv_physical_time_(&sph_system.svPhysicalTime()) {}
 //=================================================================================================//
 void TimeStepper::setRestartStep(UnsignedInt restart_step)
 {
@@ -169,6 +170,11 @@ Real TimeStepper::getGlobalTimeStepSizeWithScalingRef()
 {
     return getGlobalTimeStepSize() * sv_physical_time_->getScalingRef();
 }
+//=================================================================================================//
+SPHSolver::SPHSolver(SPHSystem &sph_system)
+    : sph_system_(sph_system), time_stepper_(sph_system) {}
+//=================================================================================================//
+SPHSolver::~SPHSolver() = default;
 //=================================================================================================//
 MainMethods &SPHSolver::getMainMethodContainer()
 {
