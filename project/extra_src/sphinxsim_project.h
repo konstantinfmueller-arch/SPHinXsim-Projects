@@ -10,6 +10,7 @@
 #include "base_simulation_builder.h"
 #include "simulation_scaling.h"
 #include "casting_inflow_speed.h"
+#include "rl_runtime_bridge.h"
 
 //=================================================================================================//
 namespace SPH

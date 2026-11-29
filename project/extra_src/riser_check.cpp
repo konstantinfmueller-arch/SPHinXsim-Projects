@@ -1,5 +1,6 @@
 #include "sphinxsys.h"
 #include "riser_check.h"
+#include <nlohmann/json.hpp>
 
 namespace SPH
 {

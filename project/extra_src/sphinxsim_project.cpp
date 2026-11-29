@@ -1,6 +1,7 @@
 #include "sphinxsys.h"
 #include "sphinxsim_project.h"
 #include "riser_check.h"
+#include <nlohmann/json.hpp>
 
 #include <iostream>
 namespace SPH

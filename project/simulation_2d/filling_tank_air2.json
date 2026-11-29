@@ -58,14 +58,20 @@
       {
         "name": "PouringAirEnvelope",
         "type": "bounding_box",
-        "lower_bound": [-0.225, 0.34],
-        "upper_bound": [-0.11, 0.43]
+        "lower_bound": [-0.225, 0.340],
+        "upper_bound": [-0.110, 0.410]
+      },
+      {
+        "name": "PouringAirTop",
+        "type": "bounding_box",
+        "lower_bound": [-0.205, 0.410],
+        "upper_bound": [-0.130, 0.430]
       },
       {
         "name": "AirBody",
         "type": "complex_shape",
-        "sub_shapes": ["MoldEnvelope", "PouringAirEnvelope", "WallBoundary", "AluminumBody"],
-        "operations": ["union", "union", "subtraction", "subtraction"]
+        "sub_shapes": ["MoldEnvelope", "PouringAirEnvelope", "PouringAirTop", "WallBoundary", "AluminumBody"],
+        "operations": ["union", "union", "union", "subtraction", "subtraction"]
       }
     ],
     "oriented_boxes": [
@@ -99,7 +105,7 @@
         "type": "boundary",
         "center": [-0.1675, 0.43],
         "normal": [0.0, -1.0],
-        "radius": 0.0375
+        "radius": 0.0175
       },
       {
         "name": "AirLeftPressure",
@@ -189,7 +195,7 @@
       },
       "on_schedule": {
         "switch_on_time": 1.0,
-        "duration": 8.0
+        "duration": 12.0
       },
       "riser_check": {
         "oriented_box": "RiserCheck",
@@ -257,7 +263,7 @@
   ],
   "gravity": [0.0, -9.81],
   "solver_parameters": {
-    "end_time": 15.0,
+    "end_time": 12.0,
     "output_interval": 0.1,
     "screen_interval": 100,
     "fluid_dynamics": {

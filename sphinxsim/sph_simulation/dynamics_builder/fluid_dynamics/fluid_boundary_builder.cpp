@@ -16,6 +16,9 @@
 #include "near_wall_boundary_ck.hpp"
 #include "sph_simulation.h"
 #include "weakly_compressible_fluid.hpp"
+#ifdef SPHINXSIM_PROJECT
+#include "sphinxsim_project.h"
+#endif
 
 #include <iostream>
 #include <nlohmann/json.hpp>
@@ -197,9 +200,19 @@ void FluidDynamicsBuilder::addBoundaryCondition(
     { // must be oriented box for emitter
         auto &emitter = fluid_body.addBodyPart<OrientedBoxByParticle>(oriented_box);
         auto &inflow_condition = main_methods.addParticleDynamicsGroup();
-        inflow_condition.add(&main_methods.template addStateDynamics<
-                              EmitterInflowConditionCK, ConstantInflowSpeed>(
-            emitter, scaling_config.jsonToReal(config.at("inflow_speed"), "Speed")));
+        if (config.contains("inflow_speed"))
+        {
+            inflow_condition.add(&main_methods.template addStateDynamics<
+                                  EmitterInflowConditionCK, ConstantInflowSpeed>(
+                emitter, scaling_config.jsonToReal(config.at("inflow_speed"), "Speed")));
+        }
+#ifdef SPHINXSIM_PROJECT
+        else
+        {
+            addExtraInflowSpeed(config_manager,main_methods, fluid_body,
+                emitter,inflow_condition,config);
+        }
+#endif
         auto &cancel_tvf = main_methods.template addStateDynamics<ConstantConstraintCK, Vecd>(
             emitter, "KernelGradientIntegral", Vecd::Zero());
         auto &fix_constraint = main_methods.template addStateDynamics<
@@ -214,6 +227,9 @@ void FluidDynamicsBuilder::addBoundaryCondition(
                 sim, config.at("on_schedule"), fluid_solver_config.emitter_on_);
         }
 
+#ifdef SPHINXSIM_PROJECT
+        addExtraEmitterFeatures(config_manager, main_methods, fluid_body, fluid_solver_config, simulation_pipeline, config);
+#endif
         assignSupplementaryConditions(
             emitter, inflow_condition, config_manager, main_methods, config);
 
